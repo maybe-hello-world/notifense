@@ -569,11 +569,11 @@ void encodeBatteryLevelStatus(
     status[2] = static_cast<uint8_t>(powerState >> 8);
 }
 
-void publishBatteryLevel(uint8_t percentage, bool sendNotification)
+bool publishBatteryLevel(uint8_t percentage, bool sendNotification)
 {
     crashLog::setLoopPhase(crashLog::LoopPhase::BleBattWrite);
     if (!batteryService.write(percentage)) {
-        diagnostics::fatalError(F("could not update BLE Battery Level"));
+        return false;
     }
 
     if (sendNotification && Bluefruit.connected()) {
@@ -581,21 +581,27 @@ void publishBatteryLevel(uint8_t percentage, bool sendNotification)
         // valid; the freshly written value remains available via GATT Read.
         batteryService.notify(percentage);
     }
+    return true;
 }
 
-void publishBatteryLevelStatus(bool sendNotification)
+bool publishBatteryLevelStatus(
+    uint8_t percentage,
+    bool charging,
+    bool sendNotification
+)
 {
     crashLog::setLoopPhase(crashLog::LoopPhase::BleBattWrite);
     uint8_t status[BATTERY_LEVEL_STATUS_LENGTH];
-    encodeBatteryLevelStatus(currentBatteryLevel, currentCharging, status);
+    encodeBatteryLevelStatus(percentage, charging, status);
 
     if (batteryLevelStatus.write(status, sizeof(status)) != sizeof(status)) {
-        diagnostics::fatalError(F("could not update BLE Battery Level Status"));
+        return false;
     }
 
     if (sendNotification && Bluefruit.connected()) {
         batteryLevelStatus.notify(status, sizeof(status));
     }
+    return true;
 }
 
 void beginBatteryService()
@@ -613,8 +619,12 @@ void beginBatteryService()
 
     currentBatteryLevel = batteryManager::readPercentage();
     currentCharging = batteryManager::isCharging();
-    publishBatteryLevel(currentBatteryLevel, false);
-    publishBatteryLevelStatus(false);
+    if (!publishBatteryLevel(currentBatteryLevel, false)) {
+        diagnostics::fatalError(F("could not initialize BLE Battery Level"));
+    }
+    if (!publishBatteryLevelStatus(currentBatteryLevel, currentCharging, false)) {
+        diagnostics::fatalError(F("could not initialize BLE Battery Level Status"));
+    }
 
     const unsigned long now = millis();
     nextBatteryLevelUpdateAt = now + BATTERY_LEVEL_INTERVAL_MS;
@@ -634,17 +644,27 @@ void updateBatteryService(unsigned long now)
 
         const bool charging = batteryManager::isCharging();
         if (charging != currentCharging) {
-            currentCharging = charging;
-            publishBatteryLevelStatus(true);
-            crashLog::recordEvent(
-                crashLog::EventType::BatteryUpdate,
-                crashLog::TaskTag::Loop,
-                currentBatteryLevel,
-                currentCharging ? 1UL : 0UL
-            );
+            if (publishBatteryLevelStatus(currentBatteryLevel, charging, true)) {
+                currentCharging = charging;
+                crashLog::recordEvent(
+                    crashLog::EventType::BatteryUpdate,
+                    crashLog::TaskTag::Loop,
+                    currentBatteryLevel,
+                    currentCharging ? 1UL : 0UL
+                );
 
-            Serial.print(F("[BATTERY BLE] Charging state changed: "));
-            Serial.println(currentCharging ? F("charging") : F("not charging"));
+                Serial.print(F("[BATTERY BLE] Charging state changed: "));
+                Serial.println(currentCharging ? F("charging") : F("not charging"));
+            } else {
+                Serial.println(F("[BATTERY BLE] Status update failed; will retry"));
+                crashLog::recordEvent(
+                    crashLog::EventType::BatteryUpdate,
+                    crashLog::TaskTag::Loop,
+                    currentBatteryLevel,
+                    0xFFFFFFFFUL
+                );
+                signalBleError();
+            }
         }
     }
 
@@ -654,19 +674,33 @@ void updateBatteryService(unsigned long now)
         crashLog::setLoopPhase(crashLog::LoopPhase::BleBattRead);
         const uint8_t percentage = batteryManager::readPercentage();
         if (percentage != currentBatteryLevel) {
-            currentBatteryLevel = percentage;
-            publishBatteryLevel(currentBatteryLevel, true);
-            publishBatteryLevelStatus(true);
-            crashLog::recordEvent(
-                crashLog::EventType::BatteryUpdate,
-                crashLog::TaskTag::Loop,
-                currentBatteryLevel,
-                currentCharging ? 1UL : 0UL
-            );
+            const bool levelOk = publishBatteryLevel(percentage, true);
+            const bool statusOk =
+                levelOk
+                && publishBatteryLevelStatus(percentage, currentCharging, true);
 
-            Serial.print(F("[BATTERY BLE] Level changed: "));
-            Serial.print(currentBatteryLevel);
-            Serial.println('%');
+            if (statusOk) {
+                currentBatteryLevel = percentage;
+                crashLog::recordEvent(
+                    crashLog::EventType::BatteryUpdate,
+                    crashLog::TaskTag::Loop,
+                    currentBatteryLevel,
+                    currentCharging ? 1UL : 0UL
+                );
+
+                Serial.print(F("[BATTERY BLE] Level changed: "));
+                Serial.print(currentBatteryLevel);
+                Serial.println('%');
+            } else {
+                Serial.println(F("[BATTERY BLE] Level update failed; will retry"));
+                crashLog::recordEvent(
+                    crashLog::EventType::BatteryUpdate,
+                    crashLog::TaskTag::Loop,
+                    percentage,
+                    0xFFFFFFFFUL
+                );
+                signalBleError();
+            }
         }
     }
 }

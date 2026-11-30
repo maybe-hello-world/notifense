@@ -1,5 +1,7 @@
 #include "notification_processor.h"
 
+#include <string.h>
+
 #include "crash_log.h"
 #include "haptic_manager.h"
 
@@ -172,6 +174,13 @@ const char *categoryName(uint8_t categoryId)
     return "Unknown";
 }
 
+bool shouldFetchAttributes(const NotificationDetails &notification)
+{
+    return notification.eventId == ANCS_EVT_NOTIFICATION_ADDED
+        && !notification.preExisting
+        && !notification.silent;
+}
+
 void loadNotificationAttributes(
     BLEAncs &ancsClient,
     NotificationDetails &notification
@@ -186,6 +195,14 @@ void loadNotificationAttributes(
 
     if (notification.appIdLength > 0) {
         crashLog::setLastAppId(notification.appId, notification.appIdLength);
+    }
+
+    // Extra ANCS text attributes are intentionally skipped for now to avoid
+    // unnecessary BLE round-trips and extra calls into Adafruit's BLEAncs
+    // getAttribute/getAppAttribute helpers. Uncomment below (and in
+    // printNotificationDetails) if title/message-based rules are added later.
+    /*
+    if (notification.appIdLength > 0) {
         crashLog::setBlePhase(crashLog::BlePhase::AncsGetAppName);
         notification.appNameLength = ancsClient.getAppAttribute(
             notification.appId,
@@ -219,6 +236,7 @@ void loadNotificationAttributes(
         notification.date,
         sizeof(notification.date) - 1
     );
+    */
 }
 
 void printAttribute(
@@ -263,15 +281,19 @@ void printNotificationDetails(const NotificationDetails &notification)
     Serial.print(F(", negative-action="));
     Serial.println(notification.negativeAction);
 
-    if (notification.eventId != ANCS_EVT_NOTIFICATION_REMOVED) {
+    if (shouldFetchAttributes(notification)) {
         printAttribute(F("[ANCS] App ID: "), notification.appId, notification.appIdLength);
+        /*
         printAttribute(F("[ANCS] App name: "), notification.appName, notification.appNameLength);
         printAttribute(F("[ANCS] Title: "), notification.title, notification.titleLength);
         printAttribute(F("[ANCS] Subtitle: "), notification.subtitle, notification.subtitleLength);
         printAttribute(F("[ANCS] Message: "), notification.message, notification.messageLength);
         printAttribute(F("[ANCS] Date: "), notification.date, notification.dateLength);
+        */
+    } else if (notification.eventId == ANCS_EVT_NOTIFICATION_REMOVED) {
+        Serial.println(F("[ANCS] Removed notification; attributes not requested"));
     } else {
-        Serial.println(F("[ANCS] Removed notification; attributes are no longer requested"));
+        Serial.println(F("[ANCS] Ignored notification; attributes not requested"));
     }
 
     Serial.println(F("======================================"));
@@ -288,7 +310,11 @@ void processNotification(
         return;
     }
 
-    NotificationDetails details = {};
+    // Stored statically rather than on the 3 KB ada_callback task stack;
+    // Bluefruit dispatches ANCS notification callbacks sequentially on one task.
+    static NotificationDetails details;
+    memset(&details, 0, sizeof(details));
+
     details.eventId = notification->eventID;
     details.categoryId = notification->categoryID;
     details.categoryCount = notification->categoryCount;
@@ -310,7 +336,7 @@ void processNotification(
         details.uid
     );
 
-    if (details.eventId != ANCS_EVT_NOTIFICATION_REMOVED) {
+    if (shouldFetchAttributes(details)) {
         loadNotificationAttributes(ancsClient, details);
         const uint16_t lenInfo = static_cast<uint16_t>(
             ((details.appIdLength & 0xFFU) << 8)

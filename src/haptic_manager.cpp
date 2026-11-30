@@ -15,6 +15,8 @@ constexpr int SENSOR_SDA_PIN = 4;
 constexpr int SENSOR_SCL_PIN = 5;
 constexpr unsigned long PLAYBACK_TIMEOUT_MS = 1000;
 constexpr unsigned long STANDBY_RETRY_MS = 100;
+constexpr uint32_t HAPTIC_MUTEX_TIMEOUT_MS = 200;
+constexpr uint8_t I2C_RECOVERY_CLOCK_PULSES = 9;
 constexpr uint8_t PROGRAMMATIC_STOP_EFFECT_ID = 118;
 constexpr uint8_t EFFECT_QUEUE_CAPACITY = 32;
 
@@ -39,6 +41,52 @@ uint8_t effectQueue[EFFECT_QUEUE_CAPACITY] = {};
 uint8_t effectQueueHead = 0;
 uint8_t effectQueueTail = 0;
 uint8_t queuedEffectCount = 0;
+
+void recoverI2cBus()
+{
+    // If a reset or brownout interrupted an I2C transaction mid-byte, the
+    // DRV2605L can hold SDA low. Clock SCL up to 9 times to release the bus
+    // and emit a clean STOP before Wire/TWIM claims the pins.
+    pinMode(SENSOR_SDA_PIN, INPUT_PULLUP);
+    pinMode(SENSOR_SCL_PIN, INPUT_PULLUP);
+    delayMicroseconds(10);
+
+    if (digitalRead(SENSOR_SDA_PIN) == HIGH) {
+        return;
+    }
+
+    Serial.println(F("[HAPTIC] SDA held low; running I2C bus recovery"));
+    digitalWrite(SENSOR_SCL_PIN, HIGH);
+    pinMode(SENSOR_SCL_PIN, OUTPUT);
+
+    for (uint8_t pulse = 0; pulse < I2C_RECOVERY_CLOCK_PULSES; ++pulse) {
+        digitalWrite(SENSOR_SCL_PIN, LOW);
+        delayMicroseconds(5);
+        digitalWrite(SENSOR_SCL_PIN, HIGH);
+        delayMicroseconds(5);
+        if (digitalRead(SENSOR_SDA_PIN) == HIGH) {
+            break;
+        }
+    }
+
+    // Generate a STOP condition (SDA rising while SCL is high).
+    digitalWrite(SENSOR_SDA_PIN, LOW);
+    pinMode(SENSOR_SDA_PIN, OUTPUT);
+    delayMicroseconds(5);
+    digitalWrite(SENSOR_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+    digitalWrite(SENSOR_SDA_PIN, HIGH);
+    delayMicroseconds(5);
+
+    pinMode(SENSOR_SDA_PIN, INPUT_PULLUP);
+    pinMode(SENSOR_SCL_PIN, INPUT_PULLUP);
+
+    if (digitalRead(SENSOR_SDA_PIN) == HIGH) {
+        Serial.println(F("[HAPTIC] I2C bus recovered"));
+    } else {
+        Serial.println(F("[HAPTIC] I2C bus still held low after recovery"));
+    }
+}
 
 void signalHapticError()
 {
@@ -118,6 +166,8 @@ bool startNextEffect(unsigned long now)
 
 void begin()
 {
+    recoverI2cBus();
+
     Serial.print(F("[HAPTIC] Initializing DRV2605... "));
     if (!haptic.begin(
         Wire,
@@ -155,8 +205,13 @@ void begin()
 
 void playEffect(uint8_t effectId)
 {
-    if (xSemaphoreTake(hapticMutex, portMAX_DELAY) != pdTRUE) {
-        Serial.println(F("[HAPTIC] Could not lock the driver"));
+    if (
+        xSemaphoreTake(
+            hapticMutex,
+            pdMS_TO_TICKS(HAPTIC_MUTEX_TIMEOUT_MS)
+        ) != pdTRUE
+    ) {
+        Serial.println(F("[HAPTIC] Could not lock the driver (timeout)"));
         signalHapticError();
         return;
     }
