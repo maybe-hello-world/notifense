@@ -1,4 +1,4 @@
-/* Based on framework-arduinoadafruitnrf52-seeed's nrf52840_s140_v6.ld with an
+/* Based on framework-arduinoadafruitnrf52-seeed's nrf52840_s140_v7.ld with an
  * added .noinit (NOLOAD) RAM section after .bss (and before .heap) for the
  * retained crash/freeze flight recorder.
  */
@@ -8,7 +8,7 @@ GROUP(-lgcc -lc -lnosys)
 
 MEMORY
 {
-    FLASH (rx) : ORIGIN = 0x26000, LENGTH = 0xED000 - 0x26000
+    FLASH (rx) : ORIGIN = 0x27000, LENGTH = 0xED000 - 0x27000
     RAM (rwx)  : ORIGIN = 0x20006000, LENGTH = 0x20040000 - 0x20006000
 }
 
