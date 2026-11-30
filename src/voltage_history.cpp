@@ -4,6 +4,7 @@
 #include <bluefruit.h>
 
 #include "battery_manager.h"
+#include "crash_log.h"
 
 namespace voltageHistory {
 namespace {
@@ -139,6 +140,12 @@ void update()
 
     if (usbPowered != lastUsbPowered) {
         lastUsbPowered = usbPowered;
+        crashLog::recordEvent(
+            crashLog::EventType::UsbStateChange,
+            crashLog::TaskTag::Loop,
+            usbPowered ? 1 : 0,
+            0
+        );
 
         if (usbPowered) {
             // Freeze the history. Do NOT measure after USB insertion:

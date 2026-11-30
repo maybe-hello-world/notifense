@@ -6,6 +6,7 @@
 #include <bluefruit.h>
 
 #include "battery_manager.h"
+#include "crash_log.h"
 #include "diagnostics.h"
 #include "notification_processor.h"
 
@@ -193,6 +194,12 @@ void requestAncsRecoveryReconnect(
 )
 {
     ancsSetupState = AncsSetupState::Failed;
+    crashLog::recordEvent(
+        crashLog::EventType::AncsRecoveryReq,
+        crashLog::TaskTag::Loop,
+        ancsSetupAttemptCount,
+        connectionState
+    );
     Serial.print(F("[ANCS] Setup failed: "));
     Serial.println(reason);
 
@@ -255,12 +262,19 @@ void updateCleanupDisconnect(
         return;
     }
 
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleCleanupDisconnect);
     ancsClient.prepareForDisconnectCleanup(connectionHandle);
     ++cleanupDisconnectAttemptCount;
     recoveryDisconnectExpected = true;
     const uint32_t result = sd_ble_gap_disconnect(
         connectionHandle,
         BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION
+    );
+    crashLog::recordEvent(
+        crashLog::EventType::AncsCleanupDisc,
+        crashLog::TaskTag::Loop,
+        connectionHandle,
+        result
     );
     if (result == NRF_SUCCESS) {
         cleanupDisconnectAttemptCount = 0;
@@ -366,7 +380,14 @@ void startManagedConnection(
         Serial.println(F("[SEC] Requesting bonded Just Works pairing"));
         Serial.println(F("[SEC] Accept the Pair request on the iPhone"));
 
-        if (!connection->requestPairing()) {
+        const bool pairingStarted = connection->requestPairing();
+        crashLog::recordEvent(
+            crashLog::EventType::BlePairingReq,
+            crashLog::TaskTag::Loop,
+            connectionHandle,
+            pairingStarted ? 1 : 0
+        );
+        if (!pairingStarted) {
             Serial.println(F("[SEC] Could not start pairing"));
             signalBleError();
         }
@@ -427,8 +448,21 @@ void updateAncsSetup(unsigned long now)
     ++ancsSetupAttemptCount;
 
     Serial.print(F("[ANCS] Discovering after reconnect delay... "));
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleAncsDiscover);
+    crashLog::recordEvent(
+        crashLog::EventType::AncsDiscoverStart,
+        crashLog::TaskTag::Loop,
+        connectionHandle,
+        ancsSetupAttemptCount
+    );
     if (!ancsClient.discovered()) {
         const bool discovered = ancsClient.discover(connectionHandle);
+        crashLog::recordEvent(
+            crashLog::EventType::AncsDiscoverEnd,
+            crashLog::TaskTag::Loop,
+            connectionHandle,
+            discovered ? 1 : 0
+        );
         if (!connectionStateMatches(connectionState)) {
             requestAncsRecoveryReconnect(
                 connectionState,
@@ -455,7 +489,21 @@ void updateAncsSetup(unsigned long now)
     Serial.println(F("found"));
 
     Serial.print(F("[ANCS] Enabling notification sources... "));
-    if (!ancsClient.enableNotification()) {
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleAncsEnable);
+    crashLog::recordEvent(
+        crashLog::EventType::AncsEnableStart,
+        crashLog::TaskTag::Loop,
+        connectionHandle,
+        ancsSetupAttemptCount
+    );
+    const bool enabled = ancsClient.enableNotification();
+    crashLog::recordEvent(
+        crashLog::EventType::AncsEnableEnd,
+        crashLog::TaskTag::Loop,
+        connectionHandle,
+        enabled ? 1 : 0
+    );
+    if (!enabled) {
         if (!connectionStateMatches(connectionState)) {
             return;
         }
@@ -523,6 +571,7 @@ void encodeBatteryLevelStatus(
 
 void publishBatteryLevel(uint8_t percentage, bool sendNotification)
 {
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleBattWrite);
     if (!batteryService.write(percentage)) {
         diagnostics::fatalError(F("could not update BLE Battery Level"));
     }
@@ -536,6 +585,7 @@ void publishBatteryLevel(uint8_t percentage, bool sendNotification)
 
 void publishBatteryLevelStatus(bool sendNotification)
 {
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleBattWrite);
     uint8_t status[BATTERY_LEVEL_STATUS_LENGTH];
     encodeBatteryLevelStatus(currentBatteryLevel, currentCharging, status);
 
@@ -586,6 +636,12 @@ void updateBatteryService(unsigned long now)
         if (charging != currentCharging) {
             currentCharging = charging;
             publishBatteryLevelStatus(true);
+            crashLog::recordEvent(
+                crashLog::EventType::BatteryUpdate,
+                crashLog::TaskTag::Loop,
+                currentBatteryLevel,
+                currentCharging ? 1UL : 0UL
+            );
 
             Serial.print(F("[BATTERY BLE] Charging state changed: "));
             Serial.println(currentCharging ? F("charging") : F("not charging"));
@@ -595,11 +651,18 @@ void updateBatteryService(unsigned long now)
     if (static_cast<long>(now - nextBatteryLevelUpdateAt) >= 0) {
         nextBatteryLevelUpdateAt = now + BATTERY_LEVEL_INTERVAL_MS;
 
+        crashLog::setLoopPhase(crashLog::LoopPhase::BleBattRead);
         const uint8_t percentage = batteryManager::readPercentage();
         if (percentage != currentBatteryLevel) {
             currentBatteryLevel = percentage;
             publishBatteryLevel(currentBatteryLevel, true);
             publishBatteryLevelStatus(true);
+            crashLog::recordEvent(
+                crashLog::EventType::BatteryUpdate,
+                crashLog::TaskTag::Loop,
+                currentBatteryLevel,
+                currentCharging ? 1UL : 0UL
+            );
 
             Serial.print(F("[BATTERY BLE] Level changed: "));
             Serial.print(currentBatteryLevel);
@@ -650,13 +713,23 @@ void bleEventCallback(ble_evt_t *event)
         return;
     }
 
+    crashLog::updateBleStackWatermark();
     const uint16_t connectionHandle = event->evt.common_evt.conn_handle;
     switch (event->header.evt_id) {
         case BLE_GAP_EVT_CONNECTED:
+            crashLog::setBlePhase(crashLog::BlePhase::BleEvtConnected);
             beginConnectionSession(connectionHandle);
+            crashLog::recordEvent(
+                crashLog::EventType::BleConnected,
+                crashLog::TaskTag::BleEvt,
+                connectionHandle,
+                connectionGeneration
+            );
+            crashLog::setBlePhase(crashLog::BlePhase::Idle);
             return;
 
         case BLE_GAP_EVT_DISCONNECTED: {
+            crashLog::setBlePhase(crashLog::BlePhase::BleEvtDisconnected);
             const uint8_t reason =
                 event->evt.gap_evt.params.disconnected.reason;
 
@@ -668,12 +741,20 @@ void bleEventCallback(ble_evt_t *event)
             }
             Serial.println(reason, HEX);
 
+            crashLog::recordEvent(
+                crashLog::EventType::BleDisconnected,
+                crashLog::TaskTag::BleEvt,
+                connectionHandle,
+                reason
+            );
             endConnectionSession(connectionHandle);
             immediateSearchLedPending.store(true, std::memory_order_release);
+            crashLog::setBlePhase(crashLog::BlePhase::Idle);
             return;
         }
 
         case BLE_GAP_EVT_CONN_SEC_UPDATE: {
+            crashLog::setBlePhase(crashLog::BlePhase::BleEvtSecUpdate);
             const uint32_t connectionState = activeConnectionState.load(
                 std::memory_order_acquire
             );
@@ -681,6 +762,7 @@ void bleEventCallback(ble_evt_t *event)
                 connectionHandleFromState(connectionState)
                     != connectionHandle
             ) {
+                crashLog::setBlePhase(crashLog::BlePhase::Idle);
                 return;
             }
 
@@ -694,6 +776,13 @@ void bleEventCallback(ble_evt_t *event)
                 secured ? connectionState : NO_CONNECTION_STATE,
                 std::memory_order_release
             );
+            crashLog::recordEvent(
+                crashLog::EventType::BleSecUpdate,
+                crashLog::TaskTag::BleEvt,
+                connectionHandle,
+                secured ? 1 : 0
+            );
+            crashLog::setBlePhase(crashLog::BlePhase::Idle);
             return;
         }
 
@@ -720,7 +809,14 @@ void updateAdvertisingRestart(unsigned long now)
         return;
     }
 
-    if (!Bluefruit.Advertising.start(0)) {
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleAdvRestart);
+    const bool restarted = Bluefruit.Advertising.start(0);
+    crashLog::recordEvent(
+        crashLog::EventType::BleAdvRestart,
+        crashLog::TaskTag::Loop,
+        restarted ? 1 : 0
+    );
+    if (!restarted) {
         advertisingRestartPending = true;
         advertisingRestartAt = now + ADVERTISING_RESTART_DELAY_MS;
         Serial.print(F("[BLE] Advertising restart failed; retrying in "));
@@ -739,6 +835,7 @@ void notificationCallback(AncsNotification_t *notification)
         return;
     }
 
+    crashLog::updateCallbackStackWatermark();
     const uint32_t connectionState = activeConnectionState.load(
         std::memory_order_acquire
     );
@@ -759,8 +856,10 @@ void notificationCallback(AncsNotification_t *notification)
         notificationProcessing.store(false, std::memory_order_release);
         return;
     }
+    crashLog::setBlePhase(crashLog::BlePhase::AncsCallbackEnter);
     diagnostics::blinkLed(LED_BLUE, 2);
     notificationProcessor::processNotification(ancsClient, notification);
+    crashLog::setBlePhase(crashLog::BlePhase::Idle);
     notificationProcessing.store(false, std::memory_order_release);
 }
 

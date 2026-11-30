@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include <HapticDrivers.hpp>
 
+#include "crash_log.h"
 #include "diagnostics.h"
 
 namespace hapticManager {
@@ -52,6 +53,7 @@ void awaitStandby(unsigned long now)
 {
     activeEffectId = 0;
     hapticState = HapticState::AwaitingStandby;
+    crashLog::setHapticStatus(static_cast<uint8_t>(hapticState), activeEffectId);
     hapticNeedsService.store(true, std::memory_order_release);
     lastStandbyAttemptAt = now - STANDBY_RETRY_MS;
 }
@@ -64,20 +66,33 @@ bool startNextEffect(unsigned long now)
 
     const uint8_t effectId = effectQueue[effectQueueHead];
 
-    if (
-        hapticState == HapticState::Standby
-        && !haptic.setMode(HapticMode::INTERNAL_TRIGGER)
-    ) {
-        Serial.println(F("[HAPTIC] Could not leave standby"));
-        awaitStandby(now);
-        return false;
+    if (hapticState == HapticState::Standby) {
+        crashLog::setLoopPhase(crashLog::LoopPhase::HapticI2cWake);
+        if (!haptic.setMode(HapticMode::INTERNAL_TRIGGER)) {
+            Serial.println(F("[HAPTIC] Could not leave standby"));
+            crashLog::recordEvent(
+                crashLog::EventType::HapticPlay,
+                crashLog::TaskTag::Loop,
+                effectId,
+                0
+            );
+            awaitStandby(now);
+            return false;
+        }
     }
 
     Serial.print(F("[HAPTIC] Playing effect "));
     Serial.println(effectId);
 
+    crashLog::setLoopPhase(crashLog::LoopPhase::HapticI2cPlay);
     if (!haptic.playEffect(effectId)) {
         Serial.println(F("[HAPTIC] Effect playback failed"));
+        crashLog::recordEvent(
+            crashLog::EventType::HapticPlay,
+            crashLog::TaskTag::Loop,
+            effectId,
+            0
+        );
         awaitStandby(now);
         return false;
     }
@@ -88,6 +103,13 @@ bool startNextEffect(unsigned long now)
     activeEffectId = effectId;
     standbyFailureReported = false;
     hapticState = HapticState::Playing;
+    crashLog::setHapticStatus(static_cast<uint8_t>(hapticState), activeEffectId);
+    crashLog::recordEvent(
+        crashLog::EventType::HapticPlay,
+        crashLog::TaskTag::Loop,
+        effectId,
+        1
+    );
     hapticNeedsService.store(true, std::memory_order_release);
     return true;
 }
@@ -143,6 +165,11 @@ void playEffect(uint8_t effectId)
         xSemaphoreGive(hapticMutex);
         Serial.print(F("[HAPTIC] Effect queue full; dropping effect "));
         Serial.println(effectId);
+        crashLog::recordEvent(
+            crashLog::EventType::HapticQueueFull,
+            crashLog::TaskTag::AncsCb,
+            effectId
+        );
         signalHapticError();
         return;
     }
@@ -153,6 +180,13 @@ void playEffect(uint8_t effectId)
     const uint8_t pendingEffectCount = queuedEffectCount;
     hapticNeedsService.store(true, std::memory_order_release);
     xSemaphoreGive(hapticMutex);
+
+    crashLog::recordEvent(
+        crashLog::EventType::HapticQueue,
+        crashLog::TaskTag::AncsCb,
+        effectId,
+        pendingEffectCount
+    );
 
     Serial.print(F("[HAPTIC] Queued effect "));
     Serial.print(effectId);
@@ -174,8 +208,17 @@ void update()
     bool signalError = false;
 
     if (hapticState == HapticState::Playing) {
+        crashLog::setLoopPhase(crashLog::LoopPhase::HapticI2cIsDone);
         if (haptic.isDone()) {
+            const uint8_t finishedEffect = activeEffectId;
+            const unsigned long elapsed = now - playbackStartedAt;
             activeEffectId = 0;
+            crashLog::recordEvent(
+                crashLog::EventType::HapticDone,
+                crashLog::TaskTag::Loop,
+                finishedEffect,
+                elapsed
+            );
             if (queuedEffectCount > 0) {
                 if (!startNextEffect(now)) {
                     signalError = true;
@@ -185,13 +228,22 @@ void update()
             }
         } else if (now - playbackStartedAt >= PLAYBACK_TIMEOUT_MS) {
             Serial.println(F("[HAPTIC] Playback timed out; stopping"));
+            const uint8_t timedOutEffect = activeEffectId;
             if (activeEffectId != PROGRAMMATIC_STOP_EFFECT_ID) {
                 signalError = true;
             }
-            if (!haptic.stop()) {
+            crashLog::setLoopPhase(crashLog::LoopPhase::HapticI2cStop);
+            const bool stopped = haptic.stop();
+            if (!stopped) {
                 Serial.println(F("[HAPTIC] Stop command failed"));
                 signalError = true;
             }
+            crashLog::recordEvent(
+                crashLog::EventType::HapticTimeout,
+                crashLog::TaskTag::Loop,
+                timedOutEffect,
+                stopped ? 1 : 0
+            );
             awaitStandby(now);
         }
     }
@@ -201,13 +253,25 @@ void update()
         && now - lastStandbyAttemptAt >= STANDBY_RETRY_MS
     ) {
         lastStandbyAttemptAt = now;
+        crashLog::setLoopPhase(crashLog::LoopPhase::HapticI2cStandby);
         if (haptic.setMode(HapticMode::STANDBY)) {
             hapticState = HapticState::Standby;
+            crashLog::setHapticStatus(static_cast<uint8_t>(hapticState), 0);
             standbyFailureReported = false;
+            crashLog::recordEvent(
+                crashLog::EventType::HapticStandby,
+                crashLog::TaskTag::Loop,
+                1
+            );
             Serial.println(F("[HAPTIC] Standby"));
         } else if (!standbyFailureReported) {
             Serial.println(F("[HAPTIC] Standby command failed; retrying"));
             standbyFailureReported = true;
+            crashLog::recordEvent(
+                crashLog::EventType::HapticStandby,
+                crashLog::TaskTag::Loop,
+                0
+            );
             signalError = true;
         }
     }

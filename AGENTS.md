@@ -15,7 +15,8 @@ The deployable firmware lives under `src/` as focused header/implementation modu
 - `src/battery_manager.{h,cpp}` — BQ25101 50 mA charger setup, VBAT ADC sampling, and piecewise-linear LiPo SoC estimation.
 - `src/power_manager.{h,cpp}` — Powers down unused XIAO Sense peripherals at boot (LSM6DS3TR-C IMU, PDM microphone, and GD25Q16C external QSPI flash deep power-down).
 - `src/voltage_history.{h,cpp}` — In-RAM battery-only discharge ring buffer (576 samples, 15-minute interval) that resets on USB disconnect and freezes on USB reconnect, dumping CSV via serial command `V`.
-- `src/diagnostics.{h,cpp}` — Active-low RGB status LED control (`LedFeedback::Essential` vs `LedFeedback::Optional`), hex formatting, and `fatalError()`.
+- `src/crash_log.{h,cpp}` + `noinit.ld` — Retained `.noinit` RAM flight recorder (160 events + phase breadcrumbs + stack high-water marks), 30 s hardware watchdog (`NRF_WDT`), Cortex-M4 fault/WDT ISR register capture (`PC`/`LR`/`CFSR`), and `InternalFS` persistence (`/crash/0.bin`..`3.bin`, written only after abnormal resets).
+- `src/diagnostics.{h,cpp}` — Active-low RGB status LED control (`LedFeedback::Essential` vs `LedFeedback::Optional`), hex formatting, and `fatalError()` (resets cleanly if triggered after `setup()` so `crash_log` persists the fault).
 
 `examples/` holds standalone diagnostic and legacy prototype sketches (`ble_main.cpp`, `check_0x5A.cpp`, `drv2605_test.cpp`, `full_android_v1.cpp`, `full_initial.cpp`). They are reference sketches, not part of the normal build; note that several older sketches target the legacy `ArduinoBLE` stack rather than Bluefruit.
 
@@ -24,7 +25,7 @@ The deployable firmware lives under `src/` as focused header/implementation modu
 ## Architecture & Hardware Constraints
 
 - **Concurrency**: SoftDevice/BLE/ANCS callbacks and `loop()` run on different FreeRTOS tasks. Cross-task state must remain synchronized (`std::atomic` connection generation state in `ble_manager.cpp`; FreeRTOS mutex `hapticMutex` in `haptic_manager.cpp`).
-- **Startup order in `setup()`**: `bleManager::begin()` (which initializes Bluefruit / S140 SoftDevice) must run before `voltageHistory::begin()`, because `voltageHistory` queries USB VBUS via `sd_power_usbregstatus_get()`. `diagnostics::turnLedsOff()` runs last after third-party library init.
+- **Startup order in `setup()`**: `crashLog::earlyInit()` runs first (reads raw `NRF_POWER->RESETREAS` and snapshots retained `.noinit` RAM before SoftDevice/modules start). `bleManager::begin()` (which initializes Bluefruit / S140 SoftDevice and mounts `InternalFS`) must run before `crashLog::begin()` and `voltageHistory::begin()`. `diagnostics::turnLedsOff()` runs after third-party library init, followed by `crashLog::markRunningAndStartWatchdog()`.
 - **Battery & charger safety**: Leave `CHARGING_CURRENT_PIN` (pin `22` / P0.13 `HICHG`) as `INPUT` to keep 50 mA charging for the 100 mAh cell. Keep `VBAT_ENABLE` driven `LOW` (Seeed warns against driving it high while charging).
 - **Power management**: DRV2605L must return to `HapticMode::STANDBY` after playback; optional LED feedback stays off by default (`ENABLE_OPTIONAL_LED_FEEDBACK = false`), leaving only essential LEDs (searching, errors, low battery).
 - **Apple BLE constraints**: GAP connection interval, slave latency, and supervision timeout in `ble_manager.cpp` are checked with `static_assert` against Apple's accessory guidelines; keep those assertions satisfied when tuning power/latency.
@@ -38,7 +39,7 @@ Run commands from the repository root with PlatformIO Core installed:
 - `pio device monitor` opens the serial console (`platformio.ini` defaults to 9600 baud, local echo, and `send_on_enter`).
 - `pio run -t clean` removes generated build output.
 
-Interactive serial commands (require Enter): `B` (battery status), `V` (voltage history CSV), `C` (clear BLE bonds while disconnected), `R` (clean ANCS/BLE reconnect retry), `P[1-123]` (play DRV2605 effect, default `1`), `H` (help).
+Interactive serial commands (require Enter): `B` (battery status), `V` (voltage history CSV), `L` (live flight recorder & stack watermarks), `D` (dump saved crash/freeze reports from flash), `X` (clear saved crash reports), `C` (clear BLE bonds while disconnected), `R` (clean ANCS/BLE reconnect retry), `P[1-123]` (play DRV2605 effect, default `1`), `H` (help).
 
 The recommended VS Code extension is PlatformIO IDE. Keep board, framework, monitor, and dependency changes in `platformio.ini`, not generated editor files.
 

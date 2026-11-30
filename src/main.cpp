@@ -2,6 +2,7 @@
 
 #include "battery_manager.h"
 #include "ble_manager.h"
+#include "crash_log.h"
 #include "diagnostics.h"
 #include "haptic_manager.h"
 #include "power_manager.h"
@@ -27,6 +28,9 @@ void printSerialCommands()
         F("[SERIAL] Commands (require Enter): "
           "B=battery, "
           "V=voltage history, "
+          "L=live log, "
+          "D=dump crashes, "
+          "X=clear crashes, "
           "C=clear bonds, "
           "R=retry BLE, "
           "P[1-123]=play haptic, "
@@ -73,6 +77,12 @@ void dispatchSerialCommand()
 
         Serial.print(F("[SERIAL] Playing test haptic effect "));
         Serial.println(effectId);
+        crashLog::recordEvent(
+            crashLog::EventType::SerialCommand,
+            crashLog::TaskTag::Loop,
+            'P',
+            effectId
+        );
         hapticManager::playEffect(effectId);
         return;
     }
@@ -85,22 +95,57 @@ void dispatchSerialCommand()
     switch (serialCommand[0]) {
         case 'b':
         case 'B':
+            crashLog::recordEvent(
+                crashLog::EventType::SerialCommand,
+                crashLog::TaskTag::Loop,
+                'B'
+            );
             batteryManager::reportStatus();
             break;
 
         case 'c':
         case 'C':
+            crashLog::recordEvent(
+                crashLog::EventType::SerialCommand,
+                crashLog::TaskTag::Loop,
+                'C'
+            );
             bleManager::clearBonds();
             break;
 
         case 'r':
         case 'R':
+            crashLog::recordEvent(
+                crashLog::EventType::SerialCommand,
+                crashLog::TaskTag::Loop,
+                'R'
+            );
             bleManager::retryAncsConnection();
             break;
 
         case 'v':
         case 'V':
+            crashLog::recordEvent(
+                crashLog::EventType::SerialCommand,
+                crashLog::TaskTag::Loop,
+                'V'
+            );
             voltageHistory::report();
+            break;
+
+        case 'l':
+        case 'L':
+            crashLog::reportLiveStatus();
+            break;
+
+        case 'd':
+        case 'D':
+            crashLog::dumpSavedReports();
+            break;
+
+        case 'x':
+        case 'X':
+            crashLog::clearSavedReports();
             break;
 
         case 'h':
@@ -159,6 +204,7 @@ void handleSerialCommands()
 
 void setup()
 {
+    crashLog::earlyInit();
     diagnostics::initializeStatusLeds(ENABLE_OPTIONAL_LED_FEEDBACK);
 
     Serial.begin(SERIAL_BAUD);
@@ -174,27 +220,46 @@ void setup()
     printSerialCommands();
     diagnostics::blinkLed(LED_BLUE, 1);
 
+    crashLog::setLoopPhase(crashLog::LoopPhase::SetupBattery);
     batteryManager::begin();
+    crashLog::setLoopPhase(crashLog::LoopPhase::SetupHaptic);
     hapticManager::begin();
+    crashLog::setLoopPhase(crashLog::LoopPhase::SetupBle);
     bleManager::begin();
 
-    // Bluefruit must already be running before voltageHistory::begin(),
-    // because it uses the SoftDevice API to query VBUS.
+    // Bluefruit must already be running before crashLog::begin() and
+    // voltageHistory::begin(), because both use SoftDevice APIs (and crashLog
+    // persists previous crash snapshots via InternalFS).
+    crashLog::begin();
+    crashLog::setLoopPhase(crashLog::LoopPhase::SetupPower);
     powerManager::begin();
+    crashLog::setLoopPhase(crashLog::LoopPhase::SetupVoltageHistory);
     voltageHistory::begin();
 
     // Also fixes our delightful mystery-red-LED situation after all
     // third-party initialization is complete.
     diagnostics::turnLedsOff();
+
+    crashLog::setLoopPhase(crashLog::LoopPhase::SetupDone);
+    crashLog::markRunningAndStartWatchdog();
 }
 
 void loop()
 {
+    crashLog::feedWatchdog();
+
+    crashLog::setLoopPhase(crashLog::LoopPhase::SerialCommand);
     handleSerialCommands();
 
+    crashLog::setLoopPhase(crashLog::LoopPhase::HapticUpdate);
     hapticManager::update();
+
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleUpdate);
     bleManager::update();
+
+    crashLog::setLoopPhase(crashLog::LoopPhase::VoltageHistoryUpdate);
     voltageHistory::update();
 
+    crashLog::setLoopPhase(crashLog::LoopPhase::IdleDelay);
     delay(100);
 }

@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "crash_log.h"
+
 namespace batteryManager {
 namespace {
 
@@ -109,7 +111,9 @@ float readVoltage()
         static_cast<float>(lastRawReading) * ADC_REFERENCE_V
     ) / ADC_LEVELS;
 
-    return adcVoltage * VBAT_DIVIDER_RATIO;
+    const float voltage = adcVoltage * VBAT_DIVIDER_RATIO;
+    crashLog::setBatteryMillivolts(static_cast<uint16_t>(voltage * 1000.0F + 0.5F));
+    return voltage;
 }
 
 uint8_t readPercentage()

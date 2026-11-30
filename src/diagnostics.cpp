@@ -1,5 +1,7 @@
 #include "diagnostics.h"
 
+#include "crash_log.h"
+
 namespace diagnostics {
 namespace {
 
@@ -73,9 +75,19 @@ void printHexByte(uint8_t value)
 
 [[noreturn]] void fatalError(const __FlashStringHelper *message)
 {
+    const bool wasRunning = crashLog::isRunning();
+    crashLog::recordFatalError(message);
+
     Serial.print(F("[FATAL] "));
     Serial.println(message);
     blinkLed(LED_RED, 1, LedFeedback::Essential);
+
+    if (wasRunning) {
+        // Runtime fatal error: allow LED blink and serial output to settle,
+        // then reset so crashLog persists the snapshot to flash and recovers.
+        delay(1000);
+        NVIC_SystemReset();
+    }
 
     while (true) {
         delay(1000);

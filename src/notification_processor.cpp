@@ -1,5 +1,6 @@
 #include "notification_processor.h"
 
+#include "crash_log.h"
 #include "haptic_manager.h"
 
 namespace notificationProcessor {
@@ -176,6 +177,7 @@ void loadNotificationAttributes(
     NotificationDetails &notification
 )
 {
+    crashLog::setBlePhase(crashLog::BlePhase::AncsGetAppId);
     notification.appIdLength = ancsClient.getAppID(
         notification.uid,
         notification.appId,
@@ -183,6 +185,8 @@ void loadNotificationAttributes(
     );
 
     if (notification.appIdLength > 0) {
+        crashLog::setLastAppId(notification.appId, notification.appIdLength);
+        crashLog::setBlePhase(crashLog::BlePhase::AncsGetAppName);
         notification.appNameLength = ancsClient.getAppAttribute(
             notification.appId,
             ANCS_APP_ATTR_DISPLAY_NAME,
@@ -191,21 +195,25 @@ void loadNotificationAttributes(
         );
     }
 
+    crashLog::setBlePhase(crashLog::BlePhase::AncsGetTitle);
     notification.titleLength = ancsClient.getTitle(
         notification.uid,
         notification.title,
         sizeof(notification.title) - 1
     );
+    crashLog::setBlePhase(crashLog::BlePhase::AncsGetSubtitle);
     notification.subtitleLength = ancsClient.getSubtitle(
         notification.uid,
         notification.subtitle,
         sizeof(notification.subtitle) - 1
     );
+    crashLog::setBlePhase(crashLog::BlePhase::AncsGetMessage);
     notification.messageLength = ancsClient.getMessage(
         notification.uid,
         notification.message,
         sizeof(notification.message) - 1
     );
+    crashLog::setBlePhase(crashLog::BlePhase::AncsGetDate);
     notification.dateLength = ancsClient.getDate(
         notification.uid,
         notification.date,
@@ -291,12 +299,45 @@ void processNotification(
     details.positiveAction = notification->eventFlags.positiveAction;
     details.negativeAction = notification->eventFlags.NegativeAction;
 
+    const unsigned long startedAt = millis();
+    const uint16_t evtCat = static_cast<uint16_t>(
+        (static_cast<uint16_t>(details.eventId) << 8) | details.categoryId
+    );
+    crashLog::recordEvent(
+        crashLog::EventType::AncsNotifRecv,
+        crashLog::TaskTag::AncsCb,
+        evtCat,
+        details.uid
+    );
+
     if (details.eventId != ANCS_EVT_NOTIFICATION_REMOVED) {
         loadNotificationAttributes(ancsClient, details);
+        const uint16_t lenInfo = static_cast<uint16_t>(
+            ((details.appIdLength & 0xFFU) << 8)
+            | (details.titleLength & 0xFFU)
+        );
+        const uint32_t flagInfo =
+            (static_cast<uint32_t>(details.messageLength & 0xFFFFU) << 16)
+            | (details.silent ? 0x01UL : 0UL)
+            | (details.important ? 0x02UL : 0UL)
+            | (details.preExisting ? 0x04UL : 0UL);
+        crashLog::recordEvent(
+            crashLog::EventType::AncsNotifAttrs,
+            crashLog::TaskTag::AncsCb,
+            lenInfo,
+            flagInfo
+        );
     }
 
     printNotificationDetails(details);
+    crashLog::setBlePhase(crashLog::BlePhase::AncsDecideAction);
     decideNotificationAction(details);
+    crashLog::recordEvent(
+        crashLog::EventType::AncsNotifDone,
+        crashLog::TaskTag::AncsCb,
+        static_cast<uint16_t>(details.uid & 0xFFFFUL),
+        millis() - startedAt
+    );
 }
 
 } // namespace notificationProcessor
