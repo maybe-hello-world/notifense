@@ -21,6 +21,19 @@ bool discardSerialCommand = false;
 // Set this to true to restore all connection and notification feedback.
 constexpr bool ENABLE_OPTIONAL_LED_FEEDBACK = false;
 
+void printSerialCommands()
+{
+    Serial.println(
+        F("[SERIAL] Commands (require Enter): "
+          "B=battery, "
+          "V=voltage history, "
+          "C=clear bonds, "
+          "R=retry BLE, "
+          "P[1-123]=play haptic, "
+          "H=help")
+    );
+}
+
 void dispatchSerialCommand()
 {
     if (serialCommandLength == 0) {
@@ -92,15 +105,7 @@ void dispatchSerialCommand()
 
         case 'h':
         case 'H':
-            Serial.println(
-                F("[SERIAL] Commands: "
-                  "B=battery, "
-                  "V=voltage history, "
-                  "C=clear bonds, "
-                  "R=retry BLE, "
-                  "P[1-123]=play haptic, "
-                  "H=help")
-            );
+            printSerialCommands();
             break;
 
         default:
@@ -166,7 +171,7 @@ void setup()
     Serial.println(F("========== Notifense ANCS v0 =========="));
     Serial.println(F("Adafruit Bluefruit + Nordic S140 SoftDevice"));
     Serial.println(F("ANCS notifications with DRV2605 haptic feedback"));
-    Serial.println(F("[SERIAL] Commands require Enter: B=battery, C=clear bonds, R=retry BLE"));
+    printSerialCommands();
     diagnostics::blinkLed(LED_BLUE, 1);
 
     batteryManager::begin();

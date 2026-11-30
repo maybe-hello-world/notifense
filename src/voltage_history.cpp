@@ -10,14 +10,17 @@ namespace {
 
 constexpr unsigned long USB_POLL_INTERVAL_MS = 1000UL;
 
-// One voltage measurement every 5 minutes.
+// One voltage measurement every 15 minutes.
+constexpr unsigned long SAMPLE_INTERVAL_MINUTES = 15UL;
 constexpr unsigned long SAMPLE_INTERVAL_MS =
-    15UL * 60UL * 1000UL;
+    SAMPLE_INTERVAL_MINUTES * 60UL * 1000UL;
 
-// 576 * 5 minutes = 2880 minutes = 48 hours.
+// 576 * 15 minutes = 8640 minutes = 144 hours (6 days).
 //
 // Each sample is only 4 bytes, so this costs ~2.3 KB RAM.
 constexpr size_t SAMPLE_CAPACITY = 576;
+constexpr unsigned long HISTORY_HOURS =
+    (SAMPLE_CAPACITY * SAMPLE_INTERVAL_MINUTES) / 60UL;
 
 struct VoltageSample {
     uint16_t elapsedMinutes;
@@ -111,10 +114,11 @@ void begin()
         startBatterySession(now);
     }
 
-    Serial.println(
-        F("[VLOG] Battery-only voltage logger ready "
-          "(5 min interval, 48 h history)")
-    );
+    Serial.print(F("[VLOG] Battery-only voltage logger ready ("));
+    Serial.print(SAMPLE_INTERVAL_MINUTES);
+    Serial.print(F(" min interval, "));
+    Serial.print(HISTORY_HOURS);
+    Serial.println(F(" h history)"));
 }
 
 void update()
@@ -180,9 +184,9 @@ void report()
     );
 
     if (sampleCount == SAMPLE_CAPACITY) {
-        Serial.println(
-            F("[VLOG] Buffer full; contains latest 48 hours")
-        );
+        Serial.print(F("[VLOG] Buffer full; contains latest "));
+        Serial.print(HISTORY_HOURS);
+        Serial.println(F(" hours"));
     }
 
     Serial.println();

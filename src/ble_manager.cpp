@@ -310,9 +310,9 @@ void startManagedConnection(
         advertisingRestartAt = now + ADVERTISING_RESTART_DELAY_MS;
 
         Serial.println();
-        Serial.println(
-            F("[BLE] Disconnected; advertising restarts in 2 seconds")
-        );
+        Serial.print(F("[BLE] Disconnected; advertising restarts in "));
+        Serial.print(ADVERTISING_RESTART_DELAY_MS);
+        Serial.println(F(" ms"));
         return;
     }
 
@@ -407,7 +407,9 @@ void updateAncsSetup(unsigned long now)
         ancsSetupState = AncsSetupState::Waiting;
         nextAncsSetupAt = now + ANCS_RECONNECT_DELAY_MS;
         Serial.println(F("[SEC] Link encrypted"));
-        Serial.println(F("[ANCS] Waiting 5 seconds before setup"));
+        Serial.print(F("[ANCS] Waiting "));
+        Serial.print(ANCS_RECONNECT_DELAY_MS);
+        Serial.println(F(" ms before setup"));
     }
 
     if (
@@ -721,7 +723,9 @@ void updateAdvertisingRestart(unsigned long now)
     if (!Bluefruit.Advertising.start(0)) {
         advertisingRestartPending = true;
         advertisingRestartAt = now + ADVERTISING_RESTART_DELAY_MS;
-        Serial.println(F("[BLE] Advertising restart failed; retrying in 2 seconds"));
+        Serial.print(F("[BLE] Advertising restart failed; retrying in "));
+        Serial.print(ADVERTISING_RESTART_DELAY_MS);
+        Serial.println(F(" ms"));
         signalBleError();
         return;
     }
