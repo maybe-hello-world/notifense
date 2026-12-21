@@ -1,10 +1,18 @@
 #include "crash_log.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
 #include <bluefruit.h>
+#include <nrf_nvic.h>
+
+#ifdef USE_TINYUSB
+#include <tusb.h>
+#endif
+
+#include "diagnostics.h"
 
 namespace crashLog {
 namespace {
@@ -12,22 +20,25 @@ namespace {
 using namespace Adafruit_LittleFS_Namespace;
 
 constexpr uint32_t RECORD_MAGIC = 0x4E544631UL; // "NTF1"
-constexpr uint16_t RECORD_VERSION = 1;
+constexpr uint16_t RECORD_VERSION = 3;
 constexpr size_t EVENT_CAPACITY = 160;
 constexpr size_t FATAL_MSG_CAPACITY = 48;
 constexpr size_t LAST_APP_ID_CAPACITY = 32;
 
-constexpr uint32_t WATCHDOG_TIMEOUT_SECONDS = 30;
+constexpr uint32_t WATCHDOG_TIMEOUT_SECONDS = 60;
 constexpr uint32_t WATCHDOG_CRV = 32768UL * WATCHDOG_TIMEOUT_SECONDS - 1UL;
-constexpr unsigned long STACK_SAMPLE_INTERVAL_MS = 10000UL;
+constexpr unsigned long STACK_SAMPLE_INTERVAL_MS = 5UL * 60UL * 1000UL;
 
 constexpr uint8_t MAX_SAVED_REPORTS = 4;
 constexpr char CRASH_DIR[] = "/crash";
 constexpr char META_PATH[] = "/crash/meta.bin";
+constexpr char META_TMP_PATH[] = "/crash/meta.tmp";
+constexpr char SLOT_TMP_PATH[] = "/crash/slot.tmp";
 constexpr uint32_t META_MAGIC = 0x4E544D31UL; // "NTM1"
 
 constexpr uint32_t SRAM_START = 0x20000000UL;
 constexpr uint32_t SRAM_END = 0x20040000UL;
+constexpr uint32_t FLASH_END = 0x00100000UL;
 
 enum class BootState : uint8_t {
     Cold = 0,
@@ -41,6 +52,11 @@ enum class BootState : uint8_t {
     FatalError = 8,
     CleanReset = 9,
     RamLostAbnormalReset = 10,
+    Healthy = 11,
+    StackOverflow = 12,
+    MallocFailed = 13,
+    NmiFault = 14,
+    UnexpectedIrq = 15,
 };
 
 struct FlightEvent {
@@ -64,17 +80,18 @@ struct CrashSnapshot {
 
     volatile uint8_t bootState;
     volatile uint8_t loopPhase;
-    volatile uint8_t blePhase;
+    volatile uint8_t bleEvtPhase;
+    volatile uint8_t ancsCbPhase;
+
     volatile uint8_t hapticState;
-
     volatile uint8_t activeHapticEffect;
+    volatile uint8_t consecutiveBootFailures;
     uint8_t reserved0;
-    volatile uint16_t lastBatteryMv;
 
+    volatile uint16_t lastBatteryMv;
     volatile uint16_t loopStackMinWords;
     volatile uint16_t bleEvtStackMinWords;
     volatile uint16_t callbackStackMinWords;
-    uint16_t reserved1;
 
     uint32_t faultPc;
     uint32_t faultLr;
@@ -94,7 +111,14 @@ struct CrashSnapshot {
     uint16_t eventCount;
 
     FlightEvent events[EVENT_CAPACITY];
+
+    uint32_t crc32;
 };
+
+static_assert(
+    sizeof(CrashSnapshot) <= 4096,
+    "CrashSnapshot exceeds fixed 4 KB RETAINED .noinit region"
+);
 
 struct CrashMeta {
     uint32_t magic;
@@ -102,23 +126,82 @@ struct CrashMeta {
     uint8_t nextSlot;
     uint8_t savedCount;
     uint32_t bootSequence;
+    uint32_t crc32;
 };
 
-// Retained across WDT, Fault, Soft, and Pin resets via noinit.ld.
+// Retained across WDT, Fault, Soft, and Pin resets in the fixed RETAINED
+// region (0x2003B000..0x2003C000) defined in noinit.ld.
 __attribute__((section(".noinit"), aligned(4)))
 CrashSnapshot retainedLog;
 
 // Regular BSS variables initialized cleanly on every boot.
-// Reused sequentially on the loop task (earlyInit/begin, reportLiveStatus,
-// dumpSavedReports) so we never allocate a ~2 KB CrashSnapshot on the 4 KB
-// FreeRTOS loop stack.
+// Kept off the 4 KB FreeRTOS loop stack; previousSnapshot preserves any
+// unpersisted crash from the prior boot (for inspection in Safe Recovery Mode),
+// while scratchSnapshot is reused by reportLiveStatus() and dumpSavedReports().
+CrashSnapshot previousSnapshot = {};
 CrashSnapshot scratchSnapshot = {};
 bool hasPreviousSnapshot = false;
+bool previousSnapshotPersisted = false;
 uint32_t bootResetReason = 0;
-CrashMeta crashMeta = {META_MAGIC, RECORD_VERSION, 0, 0, 0};
+CrashMeta crashMeta = {META_MAGIC, RECORD_VERSION, 0, 0, 0, 0};
 bool fsReady = false;
 bool watchdogStarted = false;
 unsigned long nextStackSampleAt = 0;
+
+bool isReadableMemoryAddress(const void *pointer)
+{
+    const uint32_t addr = reinterpret_cast<uint32_t>(pointer);
+    return addr != 0
+        && (addr < FLASH_END || (addr >= SRAM_START && addr < SRAM_END));
+}
+
+void writeFaultMessage(const char *prefix, const char *detail)
+{
+    size_t pos = 0;
+    if (prefix != nullptr) {
+        while (prefix[pos] != '\0' && pos < FATAL_MSG_CAPACITY - 1) {
+            retainedLog.fatalMessage[pos] = prefix[pos];
+            ++pos;
+        }
+    }
+
+    if (isReadableMemoryAddress(detail)) {
+        size_t i = 0;
+        while (detail[i] != '\0' && pos < FATAL_MSG_CAPACITY - 1) {
+            const char c = detail[i];
+            if (c < ' ' || c > '~') {
+                break;
+            }
+            retainedLog.fatalMessage[pos++] = c;
+            ++i;
+        }
+    }
+
+    retainedLog.fatalMessage[pos] = '\0';
+}
+
+void writeUnexpectedIrqMessage(uint32_t vectActive)
+{
+    char digits[12];
+    size_t digitCount = 0;
+
+    if (vectActive == 0) {
+        digits[digitCount++] = '0';
+    } else {
+        char reversed[12];
+        size_t revCount = 0;
+        while (vectActive > 0 && revCount < sizeof(reversed)) {
+            reversed[revCount++] = static_cast<char>('0' + (vectActive % 10UL));
+            vectActive /= 10UL;
+        }
+        while (revCount > 0) {
+            digits[digitCount++] = reversed[--revCount];
+        }
+    }
+    digits[digitCount] = '\0';
+
+    writeFaultMessage("UnexpectedIRQ #", digits);
+}
 
 void printHex32(uint32_t value)
 {
@@ -145,6 +228,11 @@ const __FlashStringHelper *bootStateName(uint8_t state)
         case BootState::FatalError:           return F("FATAL_ERROR");
         case BootState::CleanReset:           return F("CleanReset");
         case BootState::RamLostAbnormalReset: return F("RAM_LOST_ABNORMAL_RESET");
+        case BootState::Healthy:              return F("Healthy");
+        case BootState::StackOverflow:        return F("STACK_OVERFLOW");
+        case BootState::MallocFailed:         return F("MALLOC_FAILED");
+        case BootState::NmiFault:             return F("NMI_FAULT");
+        case BootState::UnexpectedIrq:        return F("UNEXPECTED_IRQ");
         default:                              return F("Unknown");
     }
 }
@@ -154,6 +242,8 @@ const __FlashStringHelper *loopPhaseName(uint8_t phase)
     switch (static_cast<LoopPhase>(phase)) {
         case LoopPhase::Unknown:              return F("Unknown");
         case LoopPhase::SetupStart:           return F("SetupStart");
+        case LoopPhase::UsbGraceWindow:       return F("UsbGraceWindow");
+        case LoopPhase::SafeRecovery:         return F("SafeRecovery");
         case LoopPhase::SetupBattery:         return F("SetupBattery");
         case LoopPhase::SetupHaptic:          return F("SetupHaptic");
         case LoopPhase::SetupBle:             return F("SetupBle");
@@ -219,6 +309,9 @@ const __FlashStringHelper *eventTypeName(uint8_t type)
     switch (static_cast<EventType>(type)) {
         case EventType::BootStart:         return F("BOOT_START");
         case EventType::BootReady:         return F("BOOT_READY");
+        case EventType::BootHealthy:       return F("BOOT_HEALTHY");
+        case EventType::EnterBootloader:   return F("ENTER_BOOTLOADER");
+        case EventType::SafeRecovery:      return F("SAFE_RECOVERY");
         case EventType::BleConnected:      return F("BLE_CONN");
         case EventType::BleDisconnected:   return F("BLE_DISC");
         case EventType::BleSecUpdate:      return F("BLE_SEC");
@@ -286,9 +379,71 @@ bool isAbnormalResetReason(uint32_t reason)
     return (reason & ABNORMAL_MASK) != 0;
 }
 
+uint32_t computeCrc32(const void *data, size_t length)
+{
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(data);
+    uint32_t crc = 0xFFFFFFFFUL;
+    for (size_t i = 0; i < length; ++i) {
+        crc ^= bytes[i];
+        for (uint8_t bit = 0; bit < 8; ++bit) {
+            const uint32_t mask = (crc & 1UL) != 0 ? 0xEDB88320UL : 0UL;
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+uint32_t computeMetaCrc(const CrashMeta &meta)
+{
+    return computeCrc32(&meta, offsetof(CrashMeta, crc32));
+}
+
+uint32_t computeSnapshotCrc(const CrashSnapshot &snapshot)
+{
+    return computeCrc32(&snapshot, offsetof(CrashSnapshot, crc32));
+}
+
+void sanitizeSnapshotStrings(CrashSnapshot &snapshot)
+{
+    snapshot.fatalMessage[FATAL_MSG_CAPACITY - 1] = '\0';
+    snapshot.lastAppId[LAST_APP_ID_CAPACITY - 1] = '\0';
+}
+
 void formatSlotPath(uint8_t slot, char *buffer, size_t bufferSize)
 {
     snprintf(buffer, bufferSize, "/crash/%u.bin", static_cast<unsigned>(slot));
+}
+
+bool writeFileAtomically(
+    const char *tempPath,
+    const char *finalPath,
+    const void *data,
+    size_t length
+)
+{
+    InternalFS.remove(tempPath);
+    File file = InternalFS.open(tempPath, FILE_O_WRITE);
+    if (!file) {
+        return false;
+    }
+
+    const size_t written = file.write(
+        reinterpret_cast<const uint8_t *>(data),
+        length
+    );
+    file.close();
+
+    if (written != length) {
+        InternalFS.remove(tempPath);
+        return false;
+    }
+
+    if (!InternalFS.rename(tempPath, finalPath)) {
+        InternalFS.remove(tempPath);
+        return false;
+    }
+
+    return true;
 }
 
 bool loadMeta()
@@ -308,6 +463,7 @@ bool loadMeta()
         || loaded.version != RECORD_VERSION
         || loaded.nextSlot >= MAX_SAVED_REPORTS
         || loaded.savedCount > MAX_SAVED_REPORTS
+        || loaded.crc32 != computeMetaCrc(loaded)
     ) {
         return false;
     }
@@ -318,37 +474,28 @@ bool loadMeta()
 
 bool saveMeta()
 {
-    InternalFS.remove(META_PATH);
-    File file = InternalFS.open(META_PATH, FILE_O_WRITE);
-    if (!file) {
-        return false;
-    }
-
-    const size_t written = file.write(
-        reinterpret_cast<const uint8_t *>(&crashMeta),
+    crashMeta.crc32 = computeMetaCrc(crashMeta);
+    return writeFileAtomically(
+        META_TMP_PATH,
+        META_PATH,
+        &crashMeta,
         sizeof(crashMeta)
     );
-    file.close();
-    return written == sizeof(crashMeta);
 }
 
-bool saveSnapshotToSlot(uint8_t slot, const CrashSnapshot &snapshot)
+bool saveSnapshotToSlot(uint8_t slot, CrashSnapshot &snapshot)
 {
     char path[24];
     formatSlotPath(slot, path, sizeof(path));
 
-    InternalFS.remove(path);
-    File file = InternalFS.open(path, FILE_O_WRITE);
-    if (!file) {
-        return false;
-    }
-
-    const size_t written = file.write(
-        reinterpret_cast<const uint8_t *>(&snapshot),
+    sanitizeSnapshotStrings(snapshot);
+    snapshot.crc32 = computeSnapshotCrc(snapshot);
+    return writeFileAtomically(
+        SLOT_TMP_PATH,
+        path,
+        &snapshot,
         sizeof(snapshot)
     );
-    file.close();
-    return written == sizeof(snapshot);
 }
 
 bool loadSnapshotFromSlot(uint8_t slot, CrashSnapshot &snapshot)
@@ -364,15 +511,23 @@ bool loadSnapshotFromSlot(uint8_t slot, CrashSnapshot &snapshot)
     const int bytesRead = file.read(&snapshot, sizeof(snapshot));
     file.close();
 
-    return bytesRead == static_cast<int>(sizeof(snapshot))
-        && snapshot.magic == RECORD_MAGIC
-        && snapshot.version == RECORD_VERSION
-        && snapshot.recordSize == sizeof(CrashSnapshot)
-        && snapshot.eventHead < EVENT_CAPACITY
-        && snapshot.eventCount <= EVENT_CAPACITY;
+    if (
+        bytesRead != static_cast<int>(sizeof(snapshot))
+        || snapshot.magic != RECORD_MAGIC
+        || snapshot.version != RECORD_VERSION
+        || snapshot.recordSize != sizeof(CrashSnapshot)
+        || snapshot.eventHead >= EVENT_CAPACITY
+        || snapshot.eventCount > EVENT_CAPACITY
+        || snapshot.crc32 != computeSnapshotCrc(snapshot)
+    ) {
+        return false;
+    }
+
+    sanitizeSnapshotStrings(snapshot);
+    return true;
 }
 
-void initFreshRetainedLog(uint32_t bootSequence)
+void initFreshRetainedLog(uint32_t bootSequence, uint8_t consecutiveBootFailures)
 {
     memset(&retainedLog, 0, sizeof(retainedLog));
     retainedLog.magic = RECORD_MAGIC;
@@ -382,10 +537,20 @@ void initFreshRetainedLog(uint32_t bootSequence)
     retainedLog.resetReasonRaw = bootResetReason;
     retainedLog.bootState = static_cast<uint8_t>(BootState::InSetup);
     retainedLog.loopPhase = static_cast<uint8_t>(LoopPhase::SetupStart);
-    retainedLog.blePhase = static_cast<uint8_t>(BlePhase::Idle);
+    retainedLog.bleEvtPhase = static_cast<uint8_t>(BlePhase::Idle);
+    retainedLog.ancsCbPhase = static_cast<uint8_t>(BlePhase::Idle);
+    retainedLog.consecutiveBootFailures = consecutiveBootFailures;
     retainedLog.loopStackMinWords = 0xFFFFU;
     retainedLog.bleEvtStackMinWords = 0xFFFFU;
     retainedLog.callbackStackMinWords = 0xFFFFU;
+}
+
+void printBoundedString(const char *str, size_t capacity)
+{
+    for (size_t i = 0; i < capacity && str[i] != '\0'; ++i) {
+        Serial.print(str[i]);
+    }
+    Serial.println();
 }
 
 void printSnapshot(const CrashSnapshot &snap, bool isLive)
@@ -394,6 +559,8 @@ void printSnapshot(const CrashSnapshot &snap, bool isLive)
     Serial.print(snap.bootSequence);
     Serial.print(F(" | State: "));
     Serial.print(bootStateName(snap.bootState));
+    Serial.print(F(" | Failures: "));
+    Serial.print(snap.consecutiveBootFailures);
     Serial.print(F(" | Uptime: "));
     Serial.print(snap.lastUptimeMs);
     Serial.println(F(" ms"));
@@ -404,8 +571,10 @@ void printSnapshot(const CrashSnapshot &snap, bool isLive)
 
     Serial.print(F("Phases: loop="));
     Serial.print(loopPhaseName(snap.loopPhase));
-    Serial.print(F(", ble="));
-    Serial.print(blePhaseName(snap.blePhase));
+    Serial.print(F(", bleEvt="));
+    Serial.print(blePhaseName(snap.bleEvtPhase));
+    Serial.print(F(", ancsCb="));
+    Serial.print(blePhaseName(snap.ancsCbPhase));
     Serial.print(F(" | Haptic: state="));
     Serial.print(snap.hapticState);
     Serial.print(F(", effect="));
@@ -426,12 +595,12 @@ void printSnapshot(const CrashSnapshot &snap, bool isLive)
 
     if (snap.lastAppId[0] != '\0') {
         Serial.print(F("Last App ID: "));
-        Serial.println(snap.lastAppId);
+        printBoundedString(snap.lastAppId, LAST_APP_ID_CAPACITY);
     }
 
     if (snap.fatalMessage[0] != '\0') {
         Serial.print(F("Fatal msg: "));
-        Serial.println(snap.fatalMessage);
+        printBoundedString(snap.fatalMessage, FATAL_MSG_CAPACITY);
     }
 
     if (snap.faultPc != 0 || snap.faultLr != 0 || snap.faultCfsr != 0) {
@@ -510,9 +679,13 @@ void updateStackMin(volatile uint16_t &target)
 
 void earlyInit()
 {
-    // Read RESETREAS directly before Bluefruit.begin() hands NRF_POWER to the
-    // SoftDevice. Do not clear it yet; SoftDevice clears it in begin().
-    bootResetReason = NRF_POWER->RESETREAS;
+    // Hardware WDT survives SYSRESETREQ; reload immediately if still active
+    // from the previous boot so setup() and Safe Recovery Mode get a full window.
+    feedWatchdogIfRunning();
+
+    // Arduino init() already copied NRF_POWER->RESETREAS into _reset_reason
+    // and cleared the hardware register before setup() runs.
+    bootResetReason = readResetReason();
 
     const bool magicValid =
         retainedLog.magic == RECORD_MAGIC
@@ -522,16 +695,40 @@ void earlyInit()
         && retainedLog.eventCount <= EVENT_CAPACITY;
 
     if (magicValid) {
-        memcpy(&scratchSnapshot, &retainedLog, sizeof(CrashSnapshot));
+        memcpy(&previousSnapshot, &retainedLog, sizeof(CrashSnapshot));
+        sanitizeSnapshotStrings(previousSnapshot);
         // Attach the hardware reset reason that ended the previous boot.
-        scratchSnapshot.resetReasonRaw = bootResetReason;
+        previousSnapshot.resetReasonRaw = bootResetReason;
         hasPreviousSnapshot = true;
     } else {
         hasPreviousSnapshot = false;
     }
+    previousSnapshotPersisted = false;
 
-    const uint32_t nextBoot = magicValid ? (retainedLog.bootSequence + 1UL) : 1UL;
-    initFreshRetainedLog(nextBoot);
+    const bool isColdOrPinReset =
+        bootResetReason == 0
+        || (bootResetReason & POWER_RESETREAS_RESETPIN_Msk) != 0;
+
+    uint8_t nextFailures = 0;
+    if (magicValid && !isColdOrPinReset) {
+        const BootState prevState =
+            static_cast<BootState>(previousSnapshot.bootState);
+        if (
+            prevState != BootState::CleanReset
+            && prevState != BootState::Healthy
+        ) {
+            const uint8_t prevFailures =
+                previousSnapshot.consecutiveBootFailures;
+            nextFailures = prevFailures < 0xFFU
+                ? static_cast<uint8_t>(prevFailures + 1U)
+                : 0xFFU;
+        }
+    }
+
+    const uint32_t nextBoot = magicValid
+        ? (previousSnapshot.bootSequence + 1UL)
+        : 1UL;
+    initFreshRetainedLog(nextBoot, nextFailures);
     recordEvent(
         EventType::BootStart,
         TaskTag::Setup,
@@ -543,6 +740,7 @@ void earlyInit()
 void begin()
 {
     setLoopPhase(LoopPhase::SetupCrashLog);
+    feedWatchdogIfRunning();
 
     // Combine with SoftDevice's view of RESETREAS and clear the hardware latch
     // so stale bits do not bleed into future boots.
@@ -554,7 +752,7 @@ void begin()
 
     retainedLog.resetReasonRaw = bootResetReason;
     if (hasPreviousSnapshot) {
-        scratchSnapshot.resetReasonRaw = bootResetReason;
+        previousSnapshot.resetReasonRaw = bootResetReason;
     }
 
     fsReady = InternalFS.begin();
@@ -574,28 +772,38 @@ void begin()
 
     if (hasPreviousSnapshot) {
         const BootState prevState =
-            static_cast<BootState>(scratchSnapshot.bootState);
+            static_cast<BootState>(previousSnapshot.bootState);
         if (prevState != BootState::CleanReset && prevState != BootState::Cold) {
             shouldPersist = true;
+        } else {
+            previousSnapshotPersisted = true;
         }
     } else if (isAbnormalResetReason(bootResetReason)) {
-        memset(&scratchSnapshot, 0, sizeof(scratchSnapshot));
-        scratchSnapshot.magic = RECORD_MAGIC;
-        scratchSnapshot.version = RECORD_VERSION;
-        scratchSnapshot.recordSize = sizeof(CrashSnapshot);
-        scratchSnapshot.bootSequence = crashMeta.bootSequence;
-        scratchSnapshot.resetReasonRaw = bootResetReason;
-        scratchSnapshot.bootState =
+        memset(&previousSnapshot, 0, sizeof(previousSnapshot));
+        previousSnapshot.magic = RECORD_MAGIC;
+        previousSnapshot.version = RECORD_VERSION;
+        previousSnapshot.recordSize = sizeof(CrashSnapshot);
+        previousSnapshot.bootSequence = crashMeta.bootSequence;
+        previousSnapshot.resetReasonRaw = bootResetReason;
+        previousSnapshot.bootState =
             static_cast<uint8_t>(BootState::RamLostAbnormalReset);
-        scratchSnapshot.loopStackMinWords = 0xFFFFU;
-        scratchSnapshot.bleEvtStackMinWords = 0xFFFFU;
-        scratchSnapshot.callbackStackMinWords = 0xFFFFU;
+        previousSnapshot.loopStackMinWords = 0xFFFFU;
+        previousSnapshot.bleEvtStackMinWords = 0xFFFFU;
+        previousSnapshot.callbackStackMinWords = 0xFFFFU;
         shouldPersist = true;
     }
 
+    if (shouldPersist && isSafeRecoveryNeeded()) {
+        shouldPersist = false;
+        Serial.println(
+            F("[CRASH] Skipping flash write during repeated boot failures")
+        );
+    }
+
     if (shouldPersist && fsReady) {
+        feedWatchdogIfRunning();
         const uint8_t slot = crashMeta.nextSlot;
-        if (saveSnapshotToSlot(slot, scratchSnapshot)) {
+        if (saveSnapshotToSlot(slot, previousSnapshot)) {
             crashMeta.nextSlot =
                 static_cast<uint8_t>((slot + 1U) % MAX_SAVED_REPORTS);
             if (crashMeta.savedCount < MAX_SAVED_REPORTS) {
@@ -603,11 +811,12 @@ void begin()
             }
             crashMeta.bootSequence = retainedLog.bootSequence;
             saveMeta();
+            previousSnapshotPersisted = true;
 
             Serial.print(F("[CRASH] Saved previous freeze/crash report to slot "));
             Serial.print(slot);
             Serial.print(F(" ("));
-            Serial.print(bootStateName(scratchSnapshot.bootState));
+            Serial.print(bootStateName(previousSnapshot.bootState));
             Serial.println(F(") — send D + Enter to inspect"));
         } else {
             Serial.println(F("[CRASH] Failed to persist crash report to InternalFS"));
@@ -618,6 +827,8 @@ void begin()
     Serial.print(retainedLog.bootSequence);
     Serial.print(F(" | Reset: "));
     printResetReasonBits(bootResetReason);
+    Serial.print(F(" | Failures: "));
+    Serial.print(retainedLog.consecutiveBootFailures);
     Serial.print(F(" | Saved reports: "));
     Serial.println(crashMeta.savedCount);
 }
@@ -636,7 +847,7 @@ void markRunningAndStartWatchdog()
         crashMeta.savedCount
     );
 
-    // Configure 30 s hardware watchdog running off the 32.768 kHz LFCLK
+    // Configure 60 s hardware watchdog running off the 32.768 kHz LFCLK
     // (already active for SoftDevice + FreeRTOS). Keep running in SLEEP so
     // RTOS deadlocks are caught as well as CPU spin-hangs.
     NRF_WDT->CONFIG =
@@ -661,6 +872,13 @@ void markRunningAndStartWatchdog()
     Serial.println(F(" s)"));
 }
 
+void feedWatchdogIfRunning()
+{
+    if ((NRF_WDT->RUNSTATUS & WDT_RUNSTATUS_RUNSTATUS_Msk) != 0) {
+        NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+    }
+}
+
 void feedWatchdog()
 {
     const unsigned long now = millis();
@@ -668,6 +886,8 @@ void feedWatchdog()
 
     if (watchdogStarted) {
         NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+    } else {
+        feedWatchdogIfRunning();
     }
 
     if (static_cast<long>(now - nextStackSampleAt) >= 0) {
@@ -676,9 +896,96 @@ void feedWatchdog()
     }
 }
 
+void markHealthy()
+{
+    if (retainedLog.bootState == static_cast<uint8_t>(BootState::Healthy)) {
+        return;
+    }
+
+    retainedLog.bootState = static_cast<uint8_t>(BootState::Healthy);
+    retainedLog.consecutiveBootFailures = 0;
+    retainedLog.lastUptimeMs = millis();
+    recordEvent(
+        EventType::BootHealthy,
+        TaskTag::Loop,
+        retainedLog.lastBatteryMv
+    );
+}
+
+void markCleanReset()
+{
+    retainedLog.bootState = static_cast<uint8_t>(BootState::CleanReset);
+    retainedLog.consecutiveBootFailures = 0;
+}
+
+uint8_t consecutiveBootFailureCount()
+{
+    return retainedLog.consecutiveBootFailures;
+}
+
+void clearBootFailureCount()
+{
+    retainedLog.consecutiveBootFailures = 0;
+}
+
+bool isSafeRecoveryNeeded()
+{
+    return retainedLog.consecutiveBootFailures >= SAFE_RECOVERY_FAILURE_THRESHOLD;
+}
+
+[[noreturn]] void enterBootloader(uint8_t dfuMagic, bool flushSerial)
+{
+    feedWatchdogIfRunning();
+    recordEvent(EventType::EnterBootloader, TaskTag::Loop, dfuMagic);
+    markCleanReset();
+
+    if (flushSerial && !isInISR()) {
+        Serial.flush();
+        delay(50);
+    }
+
+    feedWatchdogIfRunning();
+
+    uint8_t sdEnabled = 0;
+    (void)sd_softdevice_is_enabled(&sdEnabled);
+    if (sdEnabled != 0) {
+        (void)sd_power_gpregret_clr(0, 0xFFUL);
+        (void)sd_power_gpregret_set(0, dfuMagic);
+        (void)sd_nvic_SystemReset();
+    } else {
+        NRF_POWER->GPREGRET = dfuMagic;
+        NVIC_SystemReset();
+    }
+
+    NVIC_SystemReset();
+}
+
+[[noreturn]] void cleanReboot()
+{
+    feedWatchdogIfRunning();
+    clearBootFailureCount();
+    markCleanReset();
+
+    if (!isInISR()) {
+        Serial.flush();
+        delay(50);
+    }
+
+    feedWatchdogIfRunning();
+
+    uint8_t sdEnabled = 0;
+    (void)sd_softdevice_is_enabled(&sdEnabled);
+    if (sdEnabled != 0) {
+        (void)sd_nvic_SystemReset();
+    }
+
+    NVIC_SystemReset();
+}
+
 bool isRunning()
 {
-    return retainedLog.bootState == static_cast<uint8_t>(BootState::Running);
+    const BootState state = static_cast<BootState>(retainedLog.bootState);
+    return state == BootState::Running || state == BootState::Healthy;
 }
 
 void setLoopPhase(LoopPhase phase)
@@ -686,9 +993,14 @@ void setLoopPhase(LoopPhase phase)
     retainedLog.loopPhase = static_cast<uint8_t>(phase);
 }
 
-void setBlePhase(BlePhase phase)
+void setBleEvtPhase(BlePhase phase)
 {
-    retainedLog.blePhase = static_cast<uint8_t>(phase);
+    retainedLog.bleEvtPhase = static_cast<uint8_t>(phase);
+}
+
+void setAncsCbPhase(BlePhase phase)
+{
+    retainedLog.ancsCbPhase = static_cast<uint8_t>(phase);
 }
 
 void setHapticStatus(uint8_t state, uint8_t activeEffectId)
@@ -781,10 +1093,21 @@ void reportLiveStatus()
     taskENTER_CRITICAL();
     memcpy(&scratchSnapshot, &retainedLog, sizeof(CrashSnapshot));
     taskEXIT_CRITICAL();
+    sanitizeSnapshotStrings(scratchSnapshot);
 
     Serial.print(F("Saved crash reports in flash: "));
     Serial.println(crashMeta.savedCount);
     printSnapshot(scratchSnapshot, true);
+
+    if (hasPreviousSnapshot && !previousSnapshotPersisted) {
+        const BootState prevState =
+            static_cast<BootState>(previousSnapshot.bootState);
+        if (prevState != BootState::CleanReset && prevState != BootState::Cold) {
+            Serial.println(F("--- Previous boot snapshot (unpersisted) ---"));
+            printSnapshot(previousSnapshot, false);
+        }
+    }
+
     Serial.println(F("=========================================="));
 }
 
@@ -857,6 +1180,69 @@ void clearSavedReports()
 
 extern "C" {
 
+#ifdef USE_TINYUSB
+// Linked via -Wl,--wrap=tud_cdc_line_state_cb in platformio.ini so TinyUSB's
+// 1200-baud touch always routes through our SoftDevice-safe and WDT-safe DFU
+// helper (avoiding TU_ATTR_WEAK propagation from cdc_device.h).
+void __wrap_tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts)
+{
+    (void)rts;
+
+    if (itf == 0 && !dtr) {
+        cdc_line_coding_t coding = {};
+        tud_cdc_get_line_coding(&coding);
+        if (coding.bit_rate == 1200UL) {
+            crashLog::enterBootloader(crashLog::DFU_MAGIC_SERIAL, false);
+        }
+    }
+
+    diagnostics::wakeLoop();
+}
+#endif
+
+// Linked via -Wl,--wrap=vApplicationStackOverflowHook in platformio.ini to
+// replace the strong no-op stub in FrameworkArduino/rtos.cpp.
+void __wrap_vApplicationStackOverflowHook(
+    TaskHandle_t xTask,
+    char *pcTaskName
+)
+{
+    using namespace crashLog;
+
+    retainedLog.bootState = static_cast<uint8_t>(BootState::StackOverflow);
+    retainedLog.faultSp = reinterpret_cast<uint32_t>(xTask);
+    retainedLog.faultLr = reinterpret_cast<uint32_t>(__builtin_return_address(0));
+    writeFaultMessage("StackOverflow: ", pcTaskName);
+
+    feedWatchdogIfRunning();
+    NVIC_SystemReset();
+    while (true) {
+        __NOP();
+    }
+}
+
+// Linked via -Wl,--wrap=vApplicationMallocFailedHook in platformio.ini to
+// replace the strong no-op stub in FrameworkArduino/rtos.cpp.
+void __wrap_vApplicationMallocFailedHook(void)
+{
+    using namespace crashLog;
+
+    retainedLog.bootState = static_cast<uint8_t>(BootState::MallocFailed);
+    retainedLog.faultLr = reinterpret_cast<uint32_t>(__builtin_return_address(0));
+
+    const char *taskName = nullptr;
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+        taskName = pcTaskGetName(nullptr);
+    }
+    writeFaultMessage("MallocFailed: ", taskName);
+
+    feedWatchdogIfRunning();
+    NVIC_SystemReset();
+    while (true) {
+        __NOP();
+    }
+}
+
 void crashLogCaptureException(
     uint32_t *stackFrame,
     uint32_t excReturn,
@@ -873,8 +1259,8 @@ void crashLogCaptureException(
 
     const uint32_t frameAddr = reinterpret_cast<uint32_t>(stackFrame);
     if (
-        frameAddr >= 0x20000000UL
-        && frameAddr <= (0x20040000UL - 32UL)
+        frameAddr >= SRAM_START
+        && frameAddr <= (SRAM_END - 32UL)
         && (frameAddr & 0x3UL) == 0
     ) {
         retainedLog.faultLr = stackFrame[5];
@@ -887,7 +1273,11 @@ void crashLogCaptureException(
     retainedLog.faultMmfar = SCB->MMFAR;
     retainedLog.faultBfar = SCB->BFAR;
 
-    if (faultState == 3UL) {
+    if (faultState == static_cast<uint32_t>(BootState::UnexpectedIrq)) {
+        writeUnexpectedIrqMessage(SCB->ICSR & SCB_ICSR_VECTACTIVE_Msk);
+    }
+
+    if (faultState == static_cast<uint32_t>(BootState::WdtTimeout)) {
         // WdtTimeout: hardware resets the chip ~61 us after timeout.
         NRF_WDT->EVENTS_TIMEOUT = 0;
         while (true) {
@@ -895,7 +1285,9 @@ void crashLogCaptureException(
         }
     }
 
-    // CPU Fault: reset immediately so the snapshot is persisted to InternalFS.
+    // CPU Fault / NMI / Unexpected IRQ: reload WDT if running so the next boot
+    // has a full window to persist the snapshot or enter Safe Recovery Mode.
+    feedWatchdogIfRunning();
     NVIC_SystemReset();
     while (true) {
         __NOP();
@@ -966,5 +1358,87 @@ __attribute__((naked)) void UsageFault_Handler(void)
         "b crashLogCaptureException \n"
     );
 }
+
+__attribute__((naked)) void NMI_Handler(void)
+{
+    __asm volatile(
+        "tst lr, #4                \n"
+        "ite eq                    \n"
+        "mrseq r0, msp             \n"
+        "mrsne r0, psp             \n"
+        "mov r1, lr                \n"
+        "movs r2, #14              \n"
+        "b crashLogCaptureException \n"
+    );
+}
+
+// Replaces Default_Handler (via -Wl,--wrap=Default_Handler) and serves as the
+// weak fallback target for all unused interrupt vectors in __isr_vector so no
+// unexpected interrupt can spin forever in Handler Mode (b .) and kill USB.
+__attribute__((naked)) void __wrap_Default_Handler(void)
+{
+    __asm volatile(
+        "tst lr, #4                \n"
+        "ite eq                    \n"
+        "mrseq r0, msp             \n"
+        "mrsne r0, psp             \n"
+        "mov r1, lr                \n"
+        "movs r2, #15              \n"
+        "b crashLogCaptureException \n"
+    );
+}
+
+// Weak fallback aliases ordered ahead of FrameworkArduino's startup object.
+// Any driver/core providing a strong IRQ handler automatically wins; every
+// unimplemented IRQ resolves here instead of gcc_startup_nrf52840.S's `b .`.
+#define CRASH_LOG_WEAK_IRQ_FALLBACK(handler) \
+    void handler(void) __attribute__((weak, alias("__wrap_Default_Handler")))
+
+CRASH_LOG_WEAK_IRQ_FALLBACK(DebugMon_Handler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SysTick_Handler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(POWER_CLOCK_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(RADIO_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(UARTE0_UART0_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SPIM0_SPIS0_TWIM0_TWIS0_SPI0_TWI0_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SPIM1_SPIS1_TWIM1_TWIS1_SPI1_TWI1_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(NFCT_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(GPIOTE_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SAADC_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(TIMER0_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(TIMER1_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(TIMER2_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(RTC0_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(TEMP_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(RNG_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(ECB_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(CCM_AAR_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(RTC1_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(QDEC_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(COMP_LPCOMP_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SWI0_EGU0_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SWI1_EGU1_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SWI2_EGU2_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SWI3_EGU3_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SWI4_EGU4_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SWI5_EGU5_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(TIMER3_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(TIMER4_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(PWM0_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(PDM_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(MWU_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(PWM1_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(PWM2_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SPIM2_SPIS2_SPI2_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(RTC2_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(I2S_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(FPU_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(USBD_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(UARTE1_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(QSPI_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(CRYPTOCELL_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(PWM3_IRQHandler);
+CRASH_LOG_WEAK_IRQ_FALLBACK(SPIM3_IRQHandler);
+
+#undef CRASH_LOG_WEAK_IRQ_FALLBACK
 
 } // extern "C"

@@ -1,13 +1,19 @@
 #include "ble_manager.h"
 
 #include <atomic>
+#include <string.h>
 
 #include <Arduino.h>
 #include <bluefruit.h>
 
+#ifdef USE_TINYUSB
+#include <nrfx_power.h>
+#endif
+
 #include "battery_manager.h"
 #include "crash_log.h"
 #include "diagnostics.h"
+#include "haptic_manager.h"
 #include "notification_processor.h"
 
 namespace bleManager {
@@ -15,24 +21,45 @@ namespace {
 
 constexpr char DEVICE_NAME[] = "Notifense";
 constexpr int8_t TX_POWER_DBM = 0;
-constexpr uint16_t CONNECTION_INTERVAL_MIN_MS = 150;
-constexpr uint16_t CONNECTION_INTERVAL_MAX_MS = 165;
-constexpr uint16_t CONNECTION_SLAVE_LATENCY = 4;
+constexpr uint16_t CONNECTION_INTERVAL_MIN_MS = 15;
+constexpr uint16_t CONNECTION_INTERVAL_MAX_MS = 30;
+constexpr uint16_t CONNECTION_SLAVE_LATENCY = 30;
 constexpr uint16_t CONNECTION_SUPERVISION_TIMEOUT_MS = 6000;
+constexpr uint16_t CONNECTION_INTERVAL_MIN_UNITS =
+    (CONNECTION_INTERVAL_MIN_MS * 4U) / 5U;
+constexpr uint16_t CONNECTION_INTERVAL_MAX_UNITS =
+    (CONNECTION_INTERVAL_MAX_MS * 4U) / 5U;
+constexpr uint16_t CONNECTION_SUPERVISION_TIMEOUT_UNITS =
+    CONNECTION_SUPERVISION_TIMEOUT_MS / 10U;
 constexpr unsigned long ANCS_RECONNECT_DELAY_MS = 1000;
+constexpr unsigned long CONN_PARAM_UPDATE_DELAY_MS = 2000;
+constexpr unsigned long CONN_PARAM_UPDATE_RETRY_MS = 3000;
+constexpr uint8_t CONN_PARAM_UPDATE_MAX_ATTEMPTS = 3;
+constexpr unsigned long PAIRING_TIMEOUT_MS = 45000;
 constexpr unsigned long ADVERTISING_RESTART_DELAY_MS = 1000;
-constexpr unsigned long CLEANUP_DISCONNECT_RETRY_DELAY_MS = 1000;
-constexpr uint8_t ANCS_MAX_SETUP_ATTEMPTS = 3;
-constexpr uint8_t CLEANUP_DISCONNECT_MAX_ATTEMPTS = 3;
+constexpr unsigned long ADV_WATCHDOG_INTERVAL_MS = 30000;
+constexpr unsigned long ANCS_BACKOFF_MS[] = {
+    5000UL,
+    30000UL,
+    300000UL,
+};
 constexpr uint16_t FAST_ADVERTISING_INTERVAL = 32;
-constexpr uint16_t SLOW_ADVERTISING_INTERVAL = 1636;
+constexpr uint16_t SLOW_ADVERTISING_INTERVAL = 2056; // 1285 ms (Apple ADG)
 constexpr uint8_t FAST_ADVERTISING_TIMEOUT_SECONDS = 30;
-constexpr unsigned long SEARCH_LED_INTERVAL_MS = 10000;
+constexpr unsigned long SEARCH_LED_INTERVAL_MS = 30000;
+constexpr uint16_t SEARCH_LED_ON_MS = 25;
 constexpr unsigned long LOW_BATTERY_LED_INTERVAL_MS = 60000;
-constexpr unsigned long BATTERY_LEVEL_INTERVAL_MS = 60000;
-constexpr unsigned long CHARGING_STATUS_INTERVAL_MS = 1000;
+constexpr unsigned long BATTERY_LEVEL_INTERVAL_BATTERY_MS = 300000;
+constexpr unsigned long BATTERY_LEVEL_INTERVAL_USB_MS = 60000;
+constexpr unsigned long CHARGING_STATUS_INTERVAL_BATTERY_MS = 15000;
+constexpr unsigned long CHARGING_STATUS_INTERVAL_USB_MS = 1000;
 constexpr uint8_t LOW_BATTERY_PERCENT = 20;
+constexpr size_t SERIAL_LOG_MIN_BYTES = 64;
 
+static_assert(
+    CONNECTION_INTERVAL_MIN_MS >= 15,
+    "Apple BLE minimum interval must be at least 15 ms"
+);
 static_assert(
     CONNECTION_INTERVAL_MIN_MS % 15 == 0,
     "Apple BLE minimum interval must be a multiple of 15 ms"
@@ -42,13 +69,29 @@ static_assert(
     "Apple BLE interval range must span at least 15 ms"
 );
 static_assert(
+    CONNECTION_SLAVE_LATENCY <= 30,
+    "Apple BLE slave latency must not exceed 30"
+);
+static_assert(
     CONNECTION_INTERVAL_MAX_MS * (CONNECTION_SLAVE_LATENCY + 1) <= 2000,
     "Apple BLE interval and latency exceed the idle-event limit"
+);
+static_assert(
+    CONNECTION_SUPERVISION_TIMEOUT_MS >= 2000
+        && CONNECTION_SUPERVISION_TIMEOUT_MS <= 6000,
+    "Apple BLE supervision timeout must be between 2000 and 6000 ms"
 );
 static_assert(
     CONNECTION_INTERVAL_MAX_MS * (CONNECTION_SLAVE_LATENCY + 1) * 3
         < CONNECTION_SUPERVISION_TIMEOUT_MS,
     "Apple BLE supervision timeout is too short"
+);
+static_assert(
+    CONNECTION_INTERVAL_MIN_UNITS * 5U == CONNECTION_INTERVAL_MIN_MS * 4U
+        && CONNECTION_INTERVAL_MAX_UNITS * 5U == CONNECTION_INTERVAL_MAX_MS * 4U
+        && CONNECTION_SUPERVISION_TIMEOUT_UNITS * 10U
+            == CONNECTION_SUPERVISION_TIMEOUT_MS,
+    "BLE GAP unit conversions must be exact"
 );
 
 // Bluetooth SIG Battery Service 1.1 UUIDs. Bluefruit's BLEBas supplies
@@ -64,6 +107,7 @@ constexpr uint8_t CHARGE_LEVEL_SHIFT = 7;
 constexpr uint8_t WIRED_POWER_CONNECTED = 1;
 constexpr uint8_t CHARGE_STATE_CHARGING = 1;
 constexpr uint8_t CHARGE_STATE_DISCHARGING_ACTIVE = 2;
+constexpr uint8_t CHARGE_STATE_DISCHARGING_INACTIVE = 3;
 constexpr uint8_t CHARGE_LEVEL_GOOD = 1;
 constexpr uint8_t CHARGE_LEVEL_LOW = 2;
 constexpr uint8_t CHARGE_LEVEL_CRITICAL = 3;
@@ -90,23 +134,42 @@ enum class AncsSetupState : uint8_t {
     Failed,
 };
 
+bool bleInitialized = false;
 unsigned long nextStatusAt = 0;
+unsigned long nextAdvWatchdogAt = 0;
 unsigned long nextLowBatteryLedAt = 0;
 unsigned long nextBatteryLevelUpdateAt = 0;
 unsigned long nextChargingStatusUpdateAt = 0;
+bool batterySampleDeferred = false;
 uint8_t currentBatteryLevel = 0;
 bool currentCharging = false;
-std::atomic<bool> immediateSearchLedPending(false);
+bool currentUsbPowered = false;
+uint8_t lastPublishedBatteryStatus[BATTERY_LEVEL_STATUS_LENGTH] = {};
+bool batteryStatusPublished = false;
 
 constexpr uint32_t NO_CONNECTION_STATE = 0x0000FFFFUL;
 std::atomic<uint32_t> activeConnectionState(NO_CONNECTION_STATE);
 std::atomic<uint32_t> encryptedConnectionState(NO_CONNECTION_STATE);
 std::atomic<uint32_t> readyConnectionState(NO_CONNECTION_STATE);
+std::atomic<uint32_t> authFailedConnectionState(NO_CONNECTION_STATE);
+std::atomic<uint8_t> authFailureStatus(0);
+std::atomic<bool> disconnectLogPending(false);
+std::atomic<uint32_t> lastDisconnectMs(0);
+std::atomic<uint8_t> lastDisconnectReason(0);
+std::atomic<bool> connParamLogPending(false);
+std::atomic<uint16_t> negotiatedIntervalUnits(0);
+std::atomic<uint16_t> negotiatedSlaveLatency(0);
+std::atomic<uint16_t> negotiatedSupTimeoutUnits(0);
+std::atomic<bool> advCheckRequested(false);
 uint16_t connectionGeneration = 0;
 uint32_t managedConnectionState = NO_CONNECTION_STATE;
 AncsSetupState ancsSetupState = AncsSetupState::Idle;
 unsigned long nextAncsSetupAt = 0;
-uint8_t ancsSetupAttemptCount = 0;
+unsigned long pairingDeadlineAt = 0;
+uint8_t consecutiveAncsFailures = 0;
+bool connParamUpdatePending = false;
+uint8_t connParamUpdateAttempts = 0;
+unsigned long nextConnParamUpdateAt = 0;
 bool cleanupOnNextConnection = false;
 uint8_t cleanupDisconnectAttemptCount = 0;
 unsigned long cleanupDisconnectRetryAt = 0;
@@ -125,6 +188,108 @@ void signalBleError()
         1,
         diagnostics::LedFeedback::Essential
     );
+}
+
+void printHexByte(uint8_t value)
+{
+    if (value < 0x10) {
+        Serial.print('0');
+    }
+    Serial.print(value, HEX);
+}
+
+unsigned long recoveryBackoffMs(uint8_t failureCount)
+{
+    if (failureCount == 0) {
+        return ADVERTISING_RESTART_DELAY_MS;
+    }
+
+    constexpr size_t count =
+        sizeof(ANCS_BACKOFF_MS) / sizeof(ANCS_BACKOFF_MS[0]);
+    const size_t index = (failureCount - 1U) < count
+        ? static_cast<size_t>(failureCount - 1U)
+        : (count - 1U);
+    return ANCS_BACKOFF_MS[index];
+}
+
+void tightenWakeMs(
+    unsigned long &bestMs,
+    unsigned long now,
+    unsigned long deadline
+)
+{
+    const long remaining = static_cast<long>(deadline - now);
+    if (remaining <= 0) {
+        bestMs = 0;
+        return;
+    }
+
+    const unsigned long remainingMs = static_cast<unsigned long>(remaining);
+    if (remainingMs < bestMs) {
+        bestMs = remainingMs;
+    }
+}
+
+#ifdef USE_TINYUSB
+extern "C" void tusb_hal_nrf_power_event(uint32_t event);
+
+void usbPowerEventHandler(nrfx_power_usb_evt_t event)
+{
+    tusb_hal_nrf_power_event(static_cast<uint32_t>(event));
+}
+
+// Bluefruit.begin() uninitializes nrfx_power USB events before calling
+// sd_softdevice_enable(). If Bluefruit.begin() fails (on battery or USB),
+// restore nrfx_power USB events immediately so future VBUS plug-in detection
+// is never left dead.
+void restoreUsbPowerEventsAfterBluefruitFailure()
+{
+    uint8_t sdEnabled = 0;
+    (void)sd_softdevice_is_enabled(&sdEnabled);
+    if (sdEnabled != 0) {
+        (void)sd_softdevice_disable();
+        sdEnabled = 0;
+        (void)sd_softdevice_is_enabled(&sdEnabled);
+        if (sdEnabled != 0) {
+            return;
+        }
+    }
+
+    const uint32_t usbReg = NRF_POWER->USBREGSTATUS;
+
+    const nrfx_power_config_t pwrCfg = {0};
+    (void)nrfx_power_init(&pwrCfg);
+
+    const nrfx_power_usbevt_config_t usbCfg = {
+        .handler = usbPowerEventHandler,
+    };
+    nrfx_power_usbevt_init(&usbCfg);
+    nrfx_power_usbevt_enable();
+
+    if (
+        (usbReg & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0
+        && NRF_USBD->USBPULLUP == 0
+    ) {
+        tusb_hal_nrf_power_event(NRFX_POWER_USB_EVT_DETECTED);
+    }
+    if (
+        (usbReg & POWER_USBREGSTATUS_OUTPUTRDY_Msk) != 0
+        && NRF_USBD->USBPULLUP == 0
+    ) {
+        tusb_hal_nrf_power_event(NRFX_POWER_USB_EVT_READY);
+    }
+}
+#endif
+
+bool failBleSetup(const __FlashStringHelper *message)
+{
+    crashLog::recordFatalError(message);
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.print(F("[BLE] Setup failed: "));
+        Serial.println(message);
+    }
+    signalBleError();
+    return false;
 }
 
 uint32_t encodeConnectionState(
@@ -147,6 +312,10 @@ void beginConnectionSession(uint16_t connectionHandle)
         std::memory_order_relaxed
     );
     encryptedConnectionState.store(
+        NO_CONNECTION_STATE,
+        std::memory_order_relaxed
+    );
+    authFailedConnectionState.store(
         NO_CONNECTION_STATE,
         std::memory_order_relaxed
     );
@@ -173,6 +342,10 @@ void endConnectionSession(uint16_t connectionHandle)
         NO_CONNECTION_STATE,
         std::memory_order_relaxed
     );
+    authFailedConnectionState.store(
+        NO_CONNECTION_STATE,
+        std::memory_order_relaxed
+    );
     activeConnectionState.store(
         encodeConnectionState(
             ++connectionGeneration,
@@ -190,42 +363,57 @@ bool connectionStateMatches(uint32_t expectedState)
 
 void requestAncsRecoveryReconnect(
     uint32_t connectionState,
-    const __FlashStringHelper *reason
+    const __FlashStringHelper *reason,
+    bool prepareAncsCleanup
 )
 {
     ancsSetupState = AncsSetupState::Failed;
+    connParamUpdatePending = false;
+    readyConnectionState.store(
+        NO_CONNECTION_STATE,
+        std::memory_order_release
+    );
+
+    if (consecutiveAncsFailures < 255U) {
+        ++consecutiveAncsFailures;
+    }
+
     crashLog::recordEvent(
         crashLog::EventType::AncsRecoveryReq,
         crashLog::TaskTag::Loop,
-        ancsSetupAttemptCount,
+        consecutiveAncsFailures,
         connectionState
     );
-    Serial.print(F("[ANCS] Setup failed: "));
-    Serial.println(reason);
 
-    const uint16_t connectionHandle = connectionHandleFromState(
-        connectionState
-    );
-    ancsClient.prepareForDisconnectCleanup(connectionHandle);
-    if (ancsSetupAttemptCount >= ANCS_MAX_SETUP_ATTEMPTS) {
-        if (!connectionStateMatches(connectionState)) {
-            cleanupOnNextConnection = true;
-            cleanupDisconnectAttemptCount = 0;
-            cleanupDisconnectRetryAt = 0;
-        }
-        Serial.println(F("[ANCS] Retry limit reached; send R and Enter"));
-        signalBleError();
-        return;
+    const unsigned long backoffMs = recoveryBackoffMs(consecutiveAncsFailures);
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.print(F("[ANCS] Recovery ("));
+        Serial.print(consecutiveAncsFailures);
+        Serial.print(F(", backoff "));
+        Serial.print(backoffMs / 1000UL);
+        Serial.print(F(" s): "));
+        Serial.println(reason);
     }
 
-    Serial.print(F("[ANCS] Reconnecting for retry "));
-    Serial.print(ancsSetupAttemptCount + 1);
-    Serial.print('/');
-    Serial.println(ANCS_MAX_SETUP_ATTEMPTS);
+    if (prepareAncsCleanup) {
+        const uint16_t connectionHandle = connectionHandleFromState(
+            connectionState
+        );
+        ancsClient.prepareForDisconnectCleanup(connectionHandle);
+    }
+
     cleanupOnNextConnection = true;
     cleanupDisconnectAttemptCount = 0;
-    cleanupDisconnectRetryAt = 0;
-    if (!connectionStateMatches(connectionState)) {
+    cleanupDisconnectRetryAt = millis();
+
+    if (consecutiveAncsFailures <= 3U) {
+        signalBleError();
+    }
+
+    if (
+        !connectionStateMatches(connectionState)
+        && diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)
+    ) {
         // The disconnect already happened while discovery was blocked. Use
         // one short connection only to let Bluefruit clean stale child handles.
         Serial.println(F("[ANCS] Cleanup queued for the next connection"));
@@ -255,16 +443,12 @@ void updateCleanupDisconnect(
     ) {
         return;
     }
-    if (
-        cleanupDisconnectAttemptCount
-            >= CLEANUP_DISCONNECT_MAX_ATTEMPTS
-    ) {
-        return;
-    }
 
     crashLog::setLoopPhase(crashLog::LoopPhase::BleCleanupDisconnect);
     ancsClient.prepareForDisconnectCleanup(connectionHandle);
-    ++cleanupDisconnectAttemptCount;
+    if (cleanupDisconnectAttemptCount < 255U) {
+        ++cleanupDisconnectAttemptCount;
+    }
     recoveryDisconnectExpected = true;
     const uint32_t result = sd_ble_gap_disconnect(
         connectionHandle,
@@ -282,14 +466,21 @@ void updateCleanupDisconnect(
     }
 
     recoveryDisconnectExpected = false;
-    cleanupDisconnectRetryAt = now + CLEANUP_DISCONNECT_RETRY_DELAY_MS;
-    Serial.print(F("[ANCS] Cleanup disconnect attempt failed: "));
-    Serial.println(result);
-    if (
-        cleanupDisconnectAttemptCount
-            >= CLEANUP_DISCONNECT_MAX_ATTEMPTS
-    ) {
-        Serial.println(F("[ANCS] Disconnect retry limit reached; send R and Enter"));
+    if (result == BLE_ERROR_INVALID_CONN_HANDLE) {
+        cleanupDisconnectAttemptCount = 0;
+        return;
+    }
+
+    const unsigned long retryDelayMs =
+        cleanupDisconnectAttemptCount == 1U ? 1000UL
+        : cleanupDisconnectAttemptCount == 2U ? 5000UL
+        : 30000UL;
+    cleanupDisconnectRetryAt = now + retryDelayMs;
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.print(F("[ANCS] Cleanup disconnect failed: "));
+        Serial.println(result);
+    }
+    if (cleanupDisconnectAttemptCount == 3U) {
         signalBleError();
     }
 }
@@ -302,6 +493,8 @@ void startManagedConnection(
     managedConnectionState = connectionState;
     ancsSetupState = AncsSetupState::Idle;
     nextAncsSetupAt = 0;
+    connParamUpdatePending = false;
+    connParamUpdateAttempts = 0;
 
     const uint16_t connectionHandle = connectionHandleFromState(
         connectionState
@@ -309,24 +502,29 @@ void startManagedConnection(
 
     // Disconnected state.
     if (connectionHandle == BLE_CONN_HANDLE_INVALID) {
+        unsigned long restartDelayMs = ADVERTISING_RESTART_DELAY_MS;
         if (recoveryDisconnectExpected) {
             cleanupOnNextConnection = false;
             cleanupDisconnectAttemptCount = 0;
-        } else {
-            ancsSetupAttemptCount = 0;
+            restartDelayMs = recoveryBackoffMs(consecutiveAncsFailures);
+        } else if (!cleanupOnNextConnection) {
+            // Normal disconnect (out of range, phone reboot, etc.): reset
+            // backoff so reconnection is immediate.
+            consecutiveAncsFailures = 0;
         }
 
         recoveryDisconnectExpected = false;
         diagnostics::setLed(LED_GREEN, false);
-        immediateSearchLedPending.store(true, std::memory_order_release);
 
         advertisingRestartPending = true;
-        advertisingRestartAt = now + ADVERTISING_RESTART_DELAY_MS;
+        advertisingRestartAt = now + restartDelayMs;
+        nextAdvWatchdogAt = advertisingRestartAt + ADV_WATCHDOG_INTERVAL_MS;
 
-        Serial.println();
-        Serial.print(F("[BLE] Disconnected; advertising restarts in "));
-        Serial.print(ADVERTISING_RESTART_DELAY_MS);
-        Serial.println(F(" ms"));
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.print(F("[BLE] Disconnected; adv in "));
+            Serial.print(restartDelayMs);
+            Serial.println(F(" ms"));
+        }
         return;
     }
 
@@ -334,18 +532,23 @@ void startManagedConnection(
     advertisingRestartPending = false;
     diagnostics::setLed(LED_GREEN, true);
 
-    Serial.println();
-    Serial.print(F("[BLE] Connected on handle "));
-    Serial.println(connectionHandle);
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.print(F("[BLE] Connected on handle "));
+        Serial.println(connectionHandle);
+    }
 
     // If ANCS recovery requested a cleanup-only connection, don't perform
     // normal setup. updateCleanupDisconnect() will terminate this connection.
     if (cleanupOnNextConnection) {
-        Serial.println(F("[ANCS] Running one cleanup-only connection"));
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[ANCS] Running one cleanup-only connection"));
+        }
         cleanupDisconnectAttemptCount = 0;
         cleanupDisconnectRetryAt = now;
         return;
     }
+
+    pairingDeadlineAt = now + PAIRING_TIMEOUT_MS;
 
     // Set connection-specific TX power.
     const uint32_t txPowerResult = sd_ble_gap_tx_power_set(
@@ -358,7 +561,9 @@ void startManagedConnection(
         txPowerResult != NRF_SUCCESS
         && txPowerResult != BLE_ERROR_INVALID_CONN_HANDLE
     ) {
-        Serial.println(F("[BLE] Could not set connection TX power"));
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[BLE] Could not set connection TX power"));
+        }
         signalBleError();
     }
 
@@ -367,18 +572,33 @@ void startManagedConnection(
     BLEConnection *connection = Bluefruit.Connection(connectionHandle);
 
     if (connection == nullptr) {
-        Serial.println(F("[SEC] Could not get BLE connection object"));
-        signalBleError();
+        requestAncsRecoveryReconnect(
+            connectionState,
+            F("missing BLE connection object"),
+            false
+        );
         return;
     }
 
     if (connection->secured()) {
         // This commonly happens on reconnect when the existing bond has
         // already been used to restore encryption.
-        Serial.println(F("[SEC] Link already secured"));
+        if (
+            encryptedConnectionState.load(std::memory_order_acquire)
+                != connectionState
+        ) {
+            encryptedConnectionState.store(
+                connectionState,
+                std::memory_order_release
+            );
+        }
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[SEC] Link already secured"));
+        }
     } else {
-        Serial.println(F("[SEC] Requesting bonded Just Works pairing"));
-        Serial.println(F("[SEC] Accept the Pair request on the iPhone"));
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[SEC] Requesting bonded Just Works pairing"));
+        }
 
         const bool pairingStarted = connection->requestPairing();
         crashLog::recordEvent(
@@ -388,11 +608,71 @@ void startManagedConnection(
             pairingStarted ? 1 : 0
         );
         if (!pairingStarted) {
-            Serial.println(F("[SEC] Could not start pairing"));
-            signalBleError();
+            requestAncsRecoveryReconnect(
+                connectionState,
+                F("could not start pairing"),
+                false
+            );
         }
     }
 }
+
+void updateConnectionParameterRequest(
+    uint32_t connectionState,
+    uint16_t connectionHandle,
+    unsigned long now
+)
+{
+    if (
+        !connParamUpdatePending
+        || ancsSetupState != AncsSetupState::Ready
+        || static_cast<long>(now - nextConnParamUpdateAt) < 0
+        || notificationProcessing.load(std::memory_order_acquire)
+        || !connectionStateMatches(connectionState)
+    ) {
+        return;
+    }
+
+    // Request an explicit Apple-ADG-compliant interval range (15-30 ms,
+    // slave latency 30, supervision timeout 6000 ms) via SoftDevice directly;
+    // BLEConnection::requestConnectionParameter() sets min == max, which iOS
+    // rejects for violating the >= 15 ms span rule.
+    const ble_gap_conn_params_t connParams = {
+        .min_conn_interval = CONNECTION_INTERVAL_MIN_UNITS,
+        .max_conn_interval = CONNECTION_INTERVAL_MAX_UNITS,
+        .slave_latency = CONNECTION_SLAVE_LATENCY,
+        .conn_sup_timeout = CONNECTION_SUPERVISION_TIMEOUT_UNITS,
+    };
+
+    ++connParamUpdateAttempts;
+    const uint32_t result = sd_ble_gap_conn_param_update(
+        connectionHandle,
+        &connParams
+    );
+    if (result == NRF_SUCCESS) {
+        connParamUpdatePending = false;
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[BLE] Requested 15-30 ms, latency 30, 6000 ms"));
+        }
+        return;
+    }
+
+    if (
+        result == BLE_ERROR_INVALID_CONN_HANDLE
+        || result == NRF_ERROR_INVALID_STATE
+        || connParamUpdateAttempts >= CONN_PARAM_UPDATE_MAX_ATTEMPTS
+    ) {
+        connParamUpdatePending = false;
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.print(F("[BLE] Conn param request failed: "));
+            Serial.println(result);
+        }
+        return;
+    }
+
+    nextConnParamUpdateAt = now + CONN_PARAM_UPDATE_RETRY_MS;
+}
+
 void updateAncsSetup(unsigned long now)
 {
     const uint32_t connectionState = activeConnectionState.load(
@@ -414,23 +694,52 @@ void updateAncsSetup(unsigned long now)
     }
 
     if (
-        ancsSetupState == AncsSetupState::Idle
-        && encryptedConnectionState.load(std::memory_order_acquire)
+        authFailedConnectionState.load(std::memory_order_acquire)
             == connectionState
     ) {
-        if (ancsSetupAttemptCount >= ANCS_MAX_SETUP_ATTEMPTS) {
-            ancsSetupState = AncsSetupState::Failed;
-            Serial.println(F("[ANCS] Retry limit reached; send R and Enter"));
-            signalBleError();
+        authFailedConnectionState.store(
+            NO_CONNECTION_STATE,
+            std::memory_order_release
+        );
+        const uint8_t status = authFailureStatus.load(
+            std::memory_order_acquire
+        );
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.print(F("[SEC] Auth failed; status = 0x"));
+            printHexByte(status);
+            Serial.println();
+        }
+        requestAncsRecoveryReconnect(
+            connectionState,
+            F("pairing/authentication failed"),
+            false
+        );
+        return;
+    }
+
+    if (ancsSetupState == AncsSetupState::Idle) {
+        if (
+            encryptedConnectionState.load(std::memory_order_acquire)
+                == connectionState
+        ) {
+            ancsSetupState = AncsSetupState::Waiting;
+            nextAncsSetupAt = now + ANCS_RECONNECT_DELAY_MS;
+            if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                Serial.println(F("[SEC] Link encrypted; ANCS setup queued"));
+            }
+        } else if (static_cast<long>(now - pairingDeadlineAt) >= 0) {
+            requestAncsRecoveryReconnect(
+                connectionState,
+                F("pairing/encryption timed out"),
+                false
+            );
             return;
         }
+    }
 
-        ancsSetupState = AncsSetupState::Waiting;
-        nextAncsSetupAt = now + ANCS_RECONNECT_DELAY_MS;
-        Serial.println(F("[SEC] Link encrypted"));
-        Serial.print(F("[ANCS] Waiting "));
-        Serial.print(ANCS_RECONNECT_DELAY_MS);
-        Serial.println(F(" ms before setup"));
+    if (ancsSetupState == AncsSetupState::Ready) {
+        updateConnectionParameterRequest(connectionState, connectionHandle, now);
+        return;
     }
 
     if (
@@ -445,15 +754,13 @@ void updateAncsSetup(unsigned long now)
     // Mark the attempt before entering blocking library calls. Recovery uses
     // a fresh BLE connection rather than retrying stale handles in place.
     ancsSetupState = AncsSetupState::Failed;
-    ++ancsSetupAttemptCount;
 
-    Serial.print(F("[ANCS] Discovering after reconnect delay... "));
     crashLog::setLoopPhase(crashLog::LoopPhase::BleAncsDiscover);
     crashLog::recordEvent(
         crashLog::EventType::AncsDiscoverStart,
         crashLog::TaskTag::Loop,
         connectionHandle,
-        ancsSetupAttemptCount
+        consecutiveAncsFailures + 1U
     );
     if (!ancsClient.discovered()) {
         const bool discovered = ancsClient.discover(connectionHandle);
@@ -466,15 +773,16 @@ void updateAncsSetup(unsigned long now)
         if (!connectionStateMatches(connectionState)) {
             requestAncsRecoveryReconnect(
                 connectionState,
-                F("discovery was interrupted")
+                F("discovery was interrupted"),
+                true
             );
             return;
         }
         if (!discovered) {
-            Serial.println(F("failed"));
             requestAncsRecoveryReconnect(
                 connectionState,
-                F("characteristic discovery failed")
+                F("characteristic discovery failed"),
+                true
             );
             return;
         }
@@ -482,19 +790,18 @@ void updateAncsSetup(unsigned long now)
     if (!connectionStateMatches(connectionState)) {
         requestAncsRecoveryReconnect(
             connectionState,
-            F("discovery was interrupted")
+            F("discovery was interrupted"),
+            true
         );
         return;
     }
-    Serial.println(F("found"));
 
-    Serial.print(F("[ANCS] Enabling notification sources... "));
     crashLog::setLoopPhase(crashLog::LoopPhase::BleAncsEnable);
     crashLog::recordEvent(
         crashLog::EventType::AncsEnableStart,
         crashLog::TaskTag::Loop,
         connectionHandle,
-        ancsSetupAttemptCount
+        consecutiveAncsFailures + 1U
     );
     const bool enabled = ancsClient.enableNotification();
     crashLog::recordEvent(
@@ -507,10 +814,10 @@ void updateAncsSetup(unsigned long now)
         if (!connectionStateMatches(connectionState)) {
             return;
         }
-        Serial.println(F("failed"));
         requestAncsRecoveryReconnect(
             connectionState,
-            F("notification subscription failed")
+            F("notification subscription failed"),
+            true
         );
         return;
     }
@@ -518,16 +825,25 @@ void updateAncsSetup(unsigned long now)
         return;
     }
 
-    Serial.println(F("enabled"));
-    Serial.print(F("[ANCS] Ready for iOS notifications at "));
-    Serial.print(millis());
-    Serial.println(F(" ms"));
+    const unsigned long readyAt = millis();
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.print(F("[ANCS] Ready at "));
+        Serial.print(readyAt);
+        Serial.println(F(" ms"));
+    }
     ancsSetupState = AncsSetupState::Ready;
     readyConnectionState.store(
         connectionState,
         std::memory_order_release
     );
-    ancsSetupAttemptCount = 0;
+    consecutiveAncsFailures = 0;
+
+    // Request low-power connection parameters only after ANCS is ready so
+    // initial GATT discovery and pre-existing notification burst stay fast.
+    connParamUpdatePending = true;
+    connParamUpdateAttempts = 0;
+    nextConnParamUpdateAt = readyAt + CONN_PARAM_UPDATE_DELAY_MS;
+
     diagnostics::blinkLed(LED_BLUE, 3);
 }
 
@@ -545,6 +861,7 @@ uint8_t chargeLevelForPercentage(uint8_t percentage)
 void encodeBatteryLevelStatus(
     uint8_t percentage,
     bool charging,
+    bool usbPowered,
     uint8_t status[BATTERY_LEVEL_STATUS_LENGTH]
 )
 {
@@ -553,9 +870,13 @@ void encodeBatteryLevelStatus(
     if (charging) {
         powerState |= WIRED_POWER_CONNECTED << WIRED_POWER_SHIFT;
         powerState |= CHARGE_STATE_CHARGING << CHARGE_STATE_SHIFT;
+    } else if (usbPowered) {
+        // USB VBUS is present while ~CHG is high (charge terminated/full).
+        // Per Bluetooth SIG BAS 1.1 / GSS, report wired power connected with
+        // Discharging: Inactive (3) rather than Discharging: Active (2).
+        powerState |= WIRED_POWER_CONNECTED << WIRED_POWER_SHIFT;
+        powerState |= CHARGE_STATE_DISCHARGING_INACTIVE << CHARGE_STATE_SHIFT;
     } else {
-        // ~CHG is high both when unplugged and when charging has completed,
-        // so only active charging can be positively identified.
         powerState |= CHARGE_STATE_DISCHARGING_ACTIVE << CHARGE_STATE_SHIFT;
     }
 
@@ -587,16 +908,27 @@ bool publishBatteryLevel(uint8_t percentage, bool sendNotification)
 bool publishBatteryLevelStatus(
     uint8_t percentage,
     bool charging,
+    bool usbPowered,
     bool sendNotification
 )
 {
-    crashLog::setLoopPhase(crashLog::LoopPhase::BleBattWrite);
     uint8_t status[BATTERY_LEVEL_STATUS_LENGTH];
-    encodeBatteryLevelStatus(percentage, charging, status);
+    encodeBatteryLevelStatus(percentage, charging, usbPowered, status);
 
+    if (
+        batteryStatusPublished
+        && memcmp(status, lastPublishedBatteryStatus, sizeof(status)) == 0
+    ) {
+        return true;
+    }
+
+    crashLog::setLoopPhase(crashLog::LoopPhase::BleBattWrite);
     if (batteryLevelStatus.write(status, sizeof(status)) != sizeof(status)) {
         return false;
     }
+
+    memcpy(lastPublishedBatteryStatus, status, sizeof(status));
+    batteryStatusPublished = true;
 
     if (sendNotification && Bluefruit.connected()) {
         batteryLevelStatus.notify(status, sizeof(status));
@@ -604,59 +936,122 @@ bool publishBatteryLevelStatus(
     return true;
 }
 
-void beginBatteryService()
+bool beginBatteryService()
 {
     if (batteryService.begin() != ERROR_NONE) {
-        diagnostics::fatalError(F("BLE Battery Service initialization failed"));
+        return failBleSetup(F("BLE Battery Service initialization failed"));
     }
 
     batteryLevelStatus.setProperties(CHR_PROPS_READ | CHR_PROPS_NOTIFY);
     batteryLevelStatus.setPermission(SECMODE_OPEN, SECMODE_NO_ACCESS);
     batteryLevelStatus.setFixedLen(BATTERY_LEVEL_STATUS_LENGTH);
     if (batteryLevelStatus.begin() != ERROR_NONE) {
-        diagnostics::fatalError(F("BLE Battery Level Status initialization failed"));
+        return failBleSetup(
+            F("BLE Battery Level Status initialization failed")
+        );
     }
 
-    currentBatteryLevel = batteryManager::readPercentage();
+    const float initialVoltage = batteryManager::readVoltage();
+    currentBatteryLevel = batteryManager::estimatePercentage(initialVoltage);
     currentCharging = batteryManager::isCharging();
+    currentUsbPowered = batteryManager::isUsbPowered();
+    batteryStatusPublished = false;
+    batterySampleDeferred = false;
+
     if (!publishBatteryLevel(currentBatteryLevel, false)) {
-        diagnostics::fatalError(F("could not initialize BLE Battery Level"));
+        return failBleSetup(F("could not initialize BLE Battery Level"));
     }
-    if (!publishBatteryLevelStatus(currentBatteryLevel, currentCharging, false)) {
-        diagnostics::fatalError(F("could not initialize BLE Battery Level Status"));
+    if (
+        !publishBatteryLevelStatus(
+            currentBatteryLevel,
+            currentCharging,
+            currentUsbPowered,
+            false
+        )
+    ) {
+        return failBleSetup(F("could not initialize BLE Battery Level Status"));
     }
 
     const unsigned long now = millis();
-    nextBatteryLevelUpdateAt = now + BATTERY_LEVEL_INTERVAL_MS;
-    nextChargingStatusUpdateAt = now + CHARGING_STATUS_INTERVAL_MS;
+    nextBatteryLevelUpdateAt = now + (
+        currentUsbPowered
+            ? BATTERY_LEVEL_INTERVAL_USB_MS
+            : BATTERY_LEVEL_INTERVAL_BATTERY_MS
+    );
+    nextChargingStatusUpdateAt = now + (
+        currentUsbPowered
+            ? CHARGING_STATUS_INTERVAL_USB_MS
+            : CHARGING_STATUS_INTERVAL_BATTERY_MS
+    );
 
-    Serial.print(F("[BATTERY BLE] Initial state: "));
-    Serial.print(currentBatteryLevel);
-    Serial.print(F("%, "));
-    Serial.println(currentCharging ? F("charging") : F("not charging"));
-    Serial.println(F("[BATTERY BLE] Service 0x180F, Level 0x2A19, Status 0x2BED"));
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.print(F("[BATTERY BLE] Init: "));
+        Serial.print(currentBatteryLevel);
+        Serial.print(F("%, "));
+        Serial.println(
+            currentCharging ? F("charging")
+            : currentUsbPowered ? F("USB full/idle")
+            : F("battery")
+        );
+    }
+    return true;
 }
 
 void updateBatteryService(unsigned long now)
 {
     if (static_cast<long>(now - nextChargingStatusUpdateAt) >= 0) {
-        nextChargingStatusUpdateAt = now + CHARGING_STATUS_INTERVAL_MS;
-
         const bool charging = batteryManager::isCharging();
-        if (charging != currentCharging) {
-            if (publishBatteryLevelStatus(currentBatteryLevel, charging, true)) {
+        const bool usbPowered = batteryManager::isUsbPowered();
+        nextChargingStatusUpdateAt = now + (
+            usbPowered
+                ? CHARGING_STATUS_INTERVAL_USB_MS
+                : CHARGING_STATUS_INTERVAL_BATTERY_MS
+        );
+
+        if (charging != currentCharging || usbPowered != currentUsbPowered) {
+            if (
+                publishBatteryLevelStatus(
+                    currentBatteryLevel,
+                    charging,
+                    usbPowered,
+                    true
+                )
+            ) {
+                const bool switchedToUsb = usbPowered && !currentUsbPowered;
                 currentCharging = charging;
+                currentUsbPowered = usbPowered;
+
+                if (switchedToUsb) {
+                    const unsigned long usbDeadline =
+                        now + BATTERY_LEVEL_INTERVAL_USB_MS;
+                    if (
+                        static_cast<long>(nextBatteryLevelUpdateAt - usbDeadline)
+                            > 0
+                    ) {
+                        nextBatteryLevelUpdateAt = usbDeadline;
+                    }
+                }
+
                 crashLog::recordEvent(
                     crashLog::EventType::BatteryUpdate,
                     crashLog::TaskTag::Loop,
                     currentBatteryLevel,
-                    currentCharging ? 1UL : 0UL
+                    (currentCharging ? 1UL : 0UL)
+                        | (currentUsbPowered ? 2UL : 0UL)
                 );
 
-                Serial.print(F("[BATTERY BLE] Charging state changed: "));
-                Serial.println(currentCharging ? F("charging") : F("not charging"));
+                if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                    Serial.print(F("[BATTERY BLE] Power state: "));
+                    Serial.println(
+                        currentCharging ? F("charging")
+                        : currentUsbPowered ? F("USB full/idle")
+                        : F("battery")
+                    );
+                }
             } else {
-                Serial.println(F("[BATTERY BLE] Status update failed; will retry"));
+                if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                    Serial.println(F("[BATTERY BLE] Status update failed"));
+                }
                 crashLog::recordEvent(
                     crashLog::EventType::BatteryUpdate,
                     crashLog::TaskTag::Loop,
@@ -668,16 +1063,38 @@ void updateBatteryService(unsigned long now)
         }
     }
 
-    if (static_cast<long>(now - nextBatteryLevelUpdateAt) >= 0) {
-        nextBatteryLevelUpdateAt = now + BATTERY_LEVEL_INTERVAL_MS;
+    if (
+        batterySampleDeferred
+        || static_cast<long>(now - nextBatteryLevelUpdateAt) >= 0
+    ) {
+        if (hapticManager::isActive()) {
+            // Defer ADC read while the LRA motor is active so transient load
+            // sag does not trigger false low-battery drops.
+            batterySampleDeferred = true;
+            return;
+        }
+
+        batterySampleDeferred = false;
+        const bool usbPowered = batteryManager::isUsbPowered();
+        nextBatteryLevelUpdateAt = now + (
+            usbPowered
+                ? BATTERY_LEVEL_INTERVAL_USB_MS
+                : BATTERY_LEVEL_INTERVAL_BATTERY_MS
+        );
 
         crashLog::setLoopPhase(crashLog::LoopPhase::BleBattRead);
-        const uint8_t percentage = batteryManager::readPercentage();
+        const float voltage = batteryManager::readVoltage();
+        const uint8_t percentage = batteryManager::estimatePercentage(voltage);
         if (percentage != currentBatteryLevel) {
             const bool levelOk = publishBatteryLevel(percentage, true);
             const bool statusOk =
                 levelOk
-                && publishBatteryLevelStatus(percentage, currentCharging, true);
+                && publishBatteryLevelStatus(
+                    percentage,
+                    currentCharging,
+                    currentUsbPowered,
+                    true
+                );
 
             if (statusOk) {
                 currentBatteryLevel = percentage;
@@ -685,14 +1102,19 @@ void updateBatteryService(unsigned long now)
                     crashLog::EventType::BatteryUpdate,
                     crashLog::TaskTag::Loop,
                     currentBatteryLevel,
-                    currentCharging ? 1UL : 0UL
+                    (currentCharging ? 1UL : 0UL)
+                        | (currentUsbPowered ? 2UL : 0UL)
                 );
 
-                Serial.print(F("[BATTERY BLE] Level changed: "));
-                Serial.print(currentBatteryLevel);
-                Serial.println('%');
+                if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                    Serial.print(F("[BATTERY BLE] Level: "));
+                    Serial.print(currentBatteryLevel);
+                    Serial.println('%');
+                }
             } else {
-                Serial.println(F("[BATTERY BLE] Level update failed; will retry"));
+                if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                    Serial.println(F("[BATTERY BLE] Level update failed"));
+                }
                 crashLog::recordEvent(
                     crashLog::EventType::BatteryUpdate,
                     crashLog::TaskTag::Loop,
@@ -705,26 +1127,27 @@ void updateBatteryService(unsigned long now)
     }
 }
 
-void startAdvertising()
+bool startAdvertising()
 {
     Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
     Bluefruit.Advertising.addTxPower();
 
     if (!Bluefruit.Advertising.addService(batteryService)) {
-        diagnostics::fatalError(F("could not advertise BLE Battery Service"));
+        return failBleSetup(F("could not advertise BLE Battery Service"));
     }
 
     // BLEAncs is a client service, so this emits the 128-bit ANCS
     // Service Solicitation rather than pretending the accessory hosts ANCS.
     if (!Bluefruit.Advertising.addService(ancsClient)) {
-        diagnostics::fatalError(F("could not add ANCS Service Solicitation"));
+        return failBleSetup(F("could not add ANCS Service Solicitation"));
     }
 
     Bluefruit.ScanResponse.addName();
     Bluefruit.Advertising.restartOnDisconnect(false);
 
     // Apple recommends an exact 20 ms fast interval, followed by one of its
-    // listed slow intervals. 1022.5 ms is the battery-constrained choice.
+    // listed slow intervals. 1285 ms (2056 * 0.625 ms) is the longest Apple
+    // Accessory Design Guidelines advertising interval.
     Bluefruit.Advertising.setInterval(
         FAST_ADVERTISING_INTERVAL,
         SLOW_ADVERTISING_INTERVAL
@@ -732,13 +1155,13 @@ void startAdvertising()
     Bluefruit.Advertising.setFastTimeout(FAST_ADVERTISING_TIMEOUT_SECONDS);
 
     if (!Bluefruit.Advertising.start(0)) {
-        diagnostics::fatalError(F("advertising did not start"));
+        return failBleSetup(F("advertising did not start"));
     }
 
-    Serial.println(F("[BLE] Advertising started"));
-    Serial.println(F("[BLE] Fast interval 20 ms for 30 s, then 1022.5 ms"));
-    Serial.println(F("[ANCS] 128-bit Service Solicitation is present"));
-    Serial.println(F("[BLE] Open iOS Settings > Bluetooth and select Notifense"));
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.println(F("[BLE] Advertising: 20 ms (30 s), then 1285 ms"));
+    }
+    return true;
 }
 
 void bleEventCallback(ble_evt_t *event)
@@ -748,10 +1171,10 @@ void bleEventCallback(ble_evt_t *event)
     }
 
     crashLog::updateBleStackWatermark();
-    const uint16_t connectionHandle = event->evt.common_evt.conn_handle;
     switch (event->header.evt_id) {
-        case BLE_GAP_EVT_CONNECTED:
-            crashLog::setBlePhase(crashLog::BlePhase::BleEvtConnected);
+        case BLE_GAP_EVT_CONNECTED: {
+            crashLog::setBleEvtPhase(crashLog::BlePhase::BleEvtConnected);
+            const uint16_t connectionHandle = event->evt.gap_evt.conn_handle;
             beginConnectionSession(connectionHandle);
             crashLog::recordEvent(
                 crashLog::EventType::BleConnected,
@@ -759,21 +1182,22 @@ void bleEventCallback(ble_evt_t *event)
                 connectionHandle,
                 connectionGeneration
             );
-            crashLog::setBlePhase(crashLog::BlePhase::Idle);
+            crashLog::setBleEvtPhase(crashLog::BlePhase::Idle);
+            diagnostics::wakeLoop();
             return;
+        }
 
         case BLE_GAP_EVT_DISCONNECTED: {
-            crashLog::setBlePhase(crashLog::BlePhase::BleEvtDisconnected);
+            crashLog::setBleEvtPhase(crashLog::BlePhase::BleEvtDisconnected);
+            const uint16_t connectionHandle = event->evt.gap_evt.conn_handle;
             const uint8_t reason =
                 event->evt.gap_evt.params.disconnected.reason;
 
-            Serial.print(F("[BLE] Disconnected at "));
-            Serial.print(millis());
-            Serial.print(F(" ms; reason = 0x"));
-            if (reason < 0x10) {
-                Serial.print('0');
-            }
-            Serial.println(reason, HEX);
+            // Never call Serial.print() inside the high-priority BLE task:
+            // defer disconnect logging to loop() via atomics.
+            lastDisconnectMs.store(millis(), std::memory_order_relaxed);
+            lastDisconnectReason.store(reason, std::memory_order_relaxed);
+            disconnectLogPending.store(true, std::memory_order_release);
 
             crashLog::recordEvent(
                 crashLog::EventType::BleDisconnected,
@@ -782,13 +1206,14 @@ void bleEventCallback(ble_evt_t *event)
                 reason
             );
             endConnectionSession(connectionHandle);
-            immediateSearchLedPending.store(true, std::memory_order_release);
-            crashLog::setBlePhase(crashLog::BlePhase::Idle);
+            crashLog::setBleEvtPhase(crashLog::BlePhase::Idle);
+            diagnostics::wakeLoop();
             return;
         }
 
         case BLE_GAP_EVT_CONN_SEC_UPDATE: {
-            crashLog::setBlePhase(crashLog::BlePhase::BleEvtSecUpdate);
+            crashLog::setBleEvtPhase(crashLog::BlePhase::BleEvtSecUpdate);
+            const uint16_t connectionHandle = event->evt.gap_evt.conn_handle;
             const uint32_t connectionState = activeConnectionState.load(
                 std::memory_order_acquire
             );
@@ -796,16 +1221,15 @@ void bleEventCallback(ble_evt_t *event)
                 connectionHandleFromState(connectionState)
                     != connectionHandle
             ) {
-                crashLog::setBlePhase(crashLog::BlePhase::Idle);
+                crashLog::setBleEvtPhase(crashLog::BlePhase::Idle);
                 return;
             }
 
             const ble_gap_conn_sec_mode_t &securityMode =
                 event->evt.gap_evt.params.conn_sec_update.conn_sec.sec_mode;
-            const bool secured = !(
+            const bool secured =
                 securityMode.sm == 1
-                && securityMode.lv == 1
-            );
+                && securityMode.lv >= 2;
             encryptedConnectionState.store(
                 secured ? connectionState : NO_CONNECTION_STATE,
                 std::memory_order_release
@@ -814,19 +1238,155 @@ void bleEventCallback(ble_evt_t *event)
                 crashLog::EventType::BleSecUpdate,
                 crashLog::TaskTag::BleEvt,
                 connectionHandle,
-                secured ? 1 : 0
+                secured ? 1UL : 0UL
             );
-            crashLog::setBlePhase(crashLog::BlePhase::Idle);
+            crashLog::setBleEvtPhase(crashLog::BlePhase::Idle);
+            diagnostics::wakeLoop();
             return;
         }
+
+        case BLE_GAP_EVT_AUTH_STATUS: {
+            crashLog::setBleEvtPhase(crashLog::BlePhase::BleEvtSecUpdate);
+            const uint16_t connectionHandle = event->evt.gap_evt.conn_handle;
+            const uint32_t connectionState = activeConnectionState.load(
+                std::memory_order_acquire
+            );
+            if (
+                connectionHandleFromState(connectionState)
+                    == connectionHandle
+            ) {
+                const uint8_t status =
+                    event->evt.gap_evt.params.auth_status.auth_status;
+                if (status != BLE_GAP_SEC_STATUS_SUCCESS) {
+                    crashLog::recordEvent(
+                        crashLog::EventType::BleSecUpdate,
+                        crashLog::TaskTag::BleEvt,
+                        connectionHandle,
+                        0x80000000UL | status
+                    );
+                    authFailureStatus.store(status, std::memory_order_relaxed);
+                    authFailedConnectionState.store(
+                        connectionState,
+                        std::memory_order_release
+                    );
+                    diagnostics::wakeLoop();
+                }
+            }
+            crashLog::setBleEvtPhase(crashLog::BlePhase::Idle);
+            return;
+        }
+
+        case BLE_GAP_EVT_CONN_PARAM_UPDATE: {
+            const uint16_t connectionHandle = event->evt.gap_evt.conn_handle;
+            const uint32_t connectionState = activeConnectionState.load(
+                std::memory_order_acquire
+            );
+            if (
+                connectionHandleFromState(connectionState)
+                    == connectionHandle
+            ) {
+                const ble_gap_conn_params_t &params =
+                    event->evt.gap_evt.params.conn_param_update.conn_params;
+                negotiatedIntervalUnits.store(
+                    params.max_conn_interval,
+                    std::memory_order_relaxed
+                );
+                negotiatedSlaveLatency.store(
+                    params.slave_latency,
+                    std::memory_order_relaxed
+                );
+                negotiatedSupTimeoutUnits.store(
+                    params.conn_sup_timeout,
+                    std::memory_order_relaxed
+                );
+                connParamLogPending.store(true, std::memory_order_release);
+                diagnostics::wakeLoop();
+            }
+            return;
+        }
+
+        case BLE_GAP_EVT_ADV_SET_TERMINATED:
+            advCheckRequested.store(true, std::memory_order_release);
+            diagnostics::wakeLoop();
+            return;
 
         default:
             return;
     }
 }
 
+void flushDeferredBleLogs()
+{
+    if (disconnectLogPending.exchange(false, std::memory_order_acq_rel)) {
+        const uint32_t disconnectedAt = lastDisconnectMs.load(
+            std::memory_order_relaxed
+        );
+        const uint8_t reason = lastDisconnectReason.load(
+            std::memory_order_relaxed
+        );
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.print(F("[BLE] Disconnected at "));
+            Serial.print(disconnectedAt);
+            Serial.print(F(" ms; reason = 0x"));
+            printHexByte(reason);
+            Serial.println();
+        }
+    }
+
+    if (connParamLogPending.exchange(false, std::memory_order_acq_rel)) {
+        const uint16_t intervalUnits = negotiatedIntervalUnits.load(
+            std::memory_order_relaxed
+        );
+        const uint16_t latency = negotiatedSlaveLatency.load(
+            std::memory_order_relaxed
+        );
+        const uint16_t timeoutUnits = negotiatedSupTimeoutUnits.load(
+            std::memory_order_relaxed
+        );
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.print(F("[BLE] Negotiated: "));
+            Serial.print((static_cast<uint32_t>(intervalUnits) * 5UL) / 4UL);
+            Serial.print(F(" ms, lat "));
+            Serial.print(latency);
+            Serial.print(F(", sup "));
+            Serial.print(static_cast<uint32_t>(timeoutUnits) * 10UL);
+            Serial.println(F(" ms"));
+        }
+    }
+}
+
 void updateAdvertisingRestart(unsigned long now)
 {
+    const bool disconnected =
+        connectionHandleFromState(
+            activeConnectionState.load(std::memory_order_acquire)
+        ) == BLE_CONN_HANDLE_INVALID;
+
+    if (!disconnected) {
+        advCheckRequested.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    // Advertising health watchdog: if disconnected and no restart is scheduled,
+    // verify advertising is still running (both on ADV_SET_TERMINATED and
+    // periodically) so the pendant can never silently stop advertising.
+    if (!advertisingRestartPending) {
+        const bool eventCheck = advCheckRequested.exchange(
+            false,
+            std::memory_order_acq_rel
+        );
+        if (eventCheck || static_cast<long>(now - nextAdvWatchdogAt) >= 0) {
+            nextAdvWatchdogAt = now + ADV_WATCHDOG_INTERVAL_MS;
+            if (!Bluefruit.Advertising.isRunning()) {
+                advertisingRestartPending = true;
+                advertisingRestartAt = now;
+                if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                    Serial.println(F("[BLE] Adv stopped unexpectedly; restarting"));
+                }
+            }
+        }
+    }
+
     if (
         !advertisingRestartPending
         || static_cast<long>(now - advertisingRestartAt) < 0
@@ -853,14 +1413,18 @@ void updateAdvertisingRestart(unsigned long now)
     if (!restarted) {
         advertisingRestartPending = true;
         advertisingRestartAt = now + ADVERTISING_RESTART_DELAY_MS;
-        Serial.print(F("[BLE] Advertising restart failed; retrying in "));
-        Serial.print(ADVERTISING_RESTART_DELAY_MS);
-        Serial.println(F(" ms"));
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[BLE] Advertising restart failed; retrying"));
+        }
         signalBleError();
         return;
     }
 
-    Serial.println(F("[BLE] Advertising restarted"));
+    nextAdvWatchdogAt = now + ADV_WATCHDOG_INTERVAL_MS;
+    nextStatusAt = now;
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.println(F("[BLE] Advertising restarted"));
+    }
 }
 
 void notificationCallback(AncsNotification_t *notification)
@@ -890,23 +1454,33 @@ void notificationCallback(AncsNotification_t *notification)
         notificationProcessing.store(false, std::memory_order_release);
         return;
     }
-    crashLog::setBlePhase(crashLog::BlePhase::AncsCallbackEnter);
-    diagnostics::blinkLed(LED_BLUE, 2);
+    crashLog::setAncsCbPhase(crashLog::BlePhase::AncsCallbackEnter);
     notificationProcessor::processNotification(ancsClient, notification);
-    crashLog::setBlePhase(crashLog::BlePhase::Idle);
+    crashLog::setAncsCbPhase(crashLog::BlePhase::Idle);
     notificationProcessing.store(false, std::memory_order_release);
 }
 
 } // namespace
 
-void begin()
+bool begin()
 {
+    bleInitialized = false;
+
     // A large MTU moves occasional ANCS attributes in fewer packets. Idle
-    // radio duty cycle is controlled by the GAP intervals configured below.
+    // radio duty cycle is controlled by the GAP intervals negotiated after
+    // ANCS setup completes.
     Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
     if (!Bluefruit.begin()) {
-        diagnostics::fatalError(F("Bluefruit stack initialization failed"));
+#ifdef USE_TINYUSB
+        restoreUsbPowerEventsAfterBluefruitFailure();
+#endif
+        return failBleSetup(F("Bluefruit stack initialization failed"));
     }
+
+    // Enable REG1 internal DC-DC buck converter (external inductors fitted on
+    // XIAO nRF52840; never enable REG0/DCDCEN0) and low-power System ON sleep.
+    (void)sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE);
+    (void)sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
 
     Bluefruit.autoConnLed(false);
     Bluefruit.setTxPower(TX_POWER_DBM);
@@ -922,7 +1496,7 @@ void begin()
             CONNECTION_SUPERVISION_TIMEOUT_MS
         )
     ) {
-        diagnostics::fatalError(F("BLE low-power connection setup failed"));
+        return failBleSetup(F("BLE low-power connection setup failed"));
     }
 
     // Explicitly select Just Works capabilities. Bonding is enabled by default
@@ -930,30 +1504,39 @@ void begin()
     Bluefruit.Security.setIOCaps(false, false, false);
     Bluefruit.setEventCallback(bleEventCallback);
 
-    beginBatteryService();
+    if (!beginBatteryService()) {
+        return false;
+    }
 
     if (!ancsClient.begin()) {
-        diagnostics::fatalError(F("ANCS client initialization failed"));
+        return failBleSetup(F("ANCS client initialization failed"));
     }
     ancsClient.setNotificationCallback(notificationCallback);
 
-    Serial.print(F("[BLE] Device name: "));
-    Serial.println(DEVICE_NAME);
-    Serial.println(F("[BLE] Preferred link: 150-165 ms, latency 4, timeout 6000 ms"));
-    Serial.println(F("[BLE] TX power: 0 dBm"));
-    Serial.println(F("[SEC] Bond keys persist across BLE reconnects and power cycles"));
-    Serial.println(F("[SEC] Send C then Enter while disconnected to clear bonds"));
-    Serial.println(F("[ANCS] Send R then Enter for a clean BLE retry"));
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.println(F("[BLE] Ready: 15-30 ms, lat 30, 6000 ms, REG1 DCDC"));
+    }
 
-    startAdvertising();
+    if (!startAdvertising()) {
+        return false;
+    }
+
     const unsigned long now = millis();
     nextStatusAt = now + SEARCH_LED_INTERVAL_MS;
+    nextAdvWatchdogAt = now + ADV_WATCHDOG_INTERVAL_MS;
     nextLowBatteryLedAt = now + LOW_BATTERY_LED_INTERVAL_MS;
+    bleInitialized = true;
+    return true;
 }
 
 void update()
 {
+    if (!bleInitialized) {
+        return;
+    }
+
     const unsigned long now = millis();
+    flushDeferredBleLogs();
     updateBatteryService(now);
     updateAncsSetup(now);
     updateAdvertisingRestart(now);
@@ -962,9 +1545,11 @@ void update()
         nextLowBatteryLedAt = now + LOW_BATTERY_LED_INTERVAL_MS;
 
         if (currentBatteryLevel < LOW_BATTERY_PERCENT) {
-            Serial.print(F("[BATTERY] Low battery warning: "));
-            Serial.print(currentBatteryLevel);
-            Serial.println('%');
+            if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                Serial.print(F("[BATTERY] Low battery: "));
+                Serial.print(currentBatteryLevel);
+                Serial.println('%');
+            }
             diagnostics::blinkLed(
                 LED_RED,
                 1,
@@ -973,25 +1558,24 @@ void update()
         }
     }
 
-    if (
-        immediateSearchLedPending.exchange(
-            false,
-            std::memory_order_acq_rel
-        )
-        || static_cast<long>(now - nextStatusAt) >= 0
-    ) {
+    if (static_cast<long>(now - nextStatusAt) >= 0) {
         nextStatusAt = now + SEARCH_LED_INTERVAL_MS;
 
         if (
             connectionHandleFromState(
                 activeConnectionState.load(std::memory_order_acquire)
             ) == BLE_CONN_HANDLE_INVALID
+            && Bluefruit.Advertising.isRunning()
         ) {
-            Serial.println(F("[BLE] Advertising; waiting for iPhone connection"));
+            if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                Serial.println(F("[BLE] Advertising; waiting for iPhone"));
+            }
             diagnostics::blinkLed(
                 LED_BLUE,
                 1,
-                diagnostics::LedFeedback::Essential
+                diagnostics::LedFeedback::Essential,
+                SEARCH_LED_ON_MS,
+                SEARCH_LED_ON_MS
             );
         }
     }
@@ -999,31 +1583,48 @@ void update()
 
 void clearBonds()
 {
+    if (!bleInitialized) {
+        return;
+    }
+
     if (
         connectionHandleFromState(
             activeConnectionState.load(std::memory_order_acquire)
         ) != BLE_CONN_HANDLE_INVALID
     ) {
-        Serial.println(F("[SEC] Disconnect before clearing bonds"));
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[SEC] Disconnect before clearing bonds"));
+        }
         return;
     }
 
     Bluefruit.Periph.clearBonds();
-    Serial.println(F("[SEC] Device bond storage cleared"));
-    Serial.println(F("[SEC] Also use Forget This Device on the iPhone before pairing again"));
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.println(F("[SEC] Bonds cleared; Forget This Device on iPhone"));
+    }
     diagnostics::blinkLed(LED_RED, 2);
 }
 
 void retryAncsConnection()
 {
+    if (!bleInitialized) {
+        return;
+    }
+
+    const unsigned long now = millis();
     readyConnectionState.store(
         NO_CONNECTION_STATE,
         std::memory_order_release
     );
-    ancsSetupAttemptCount = 0;
-    cleanupOnNextConnection = true;
+    authFailedConnectionState.store(
+        NO_CONNECTION_STATE,
+        std::memory_order_release
+    );
+    consecutiveAncsFailures = 0;
+    connParamUpdatePending = false;
     cleanupDisconnectAttemptCount = 0;
-    cleanupDisconnectRetryAt = 0;
+    cleanupDisconnectRetryAt = now;
+
     const uint32_t connectionState = activeConnectionState.load(
         std::memory_order_acquire
     );
@@ -1031,12 +1632,123 @@ void retryAncsConnection()
         connectionState
     );
     if (connectionHandle == BLE_CONN_HANDLE_INVALID) {
-        Serial.println(F("[ANCS] Cleanup armed; ANCS retries on the following connection"));
+        // Avoid forcing an unnecessary extra disconnect when already cleanly
+        // disconnected unless stale ANCS handles remain open.
+        cleanupOnNextConnection = ancsClient.discovered();
+        if (advertisingRestartPending) {
+            advertisingRestartAt = now;
+        } else if (!Bluefruit.Advertising.isRunning()) {
+            advertisingRestartPending = true;
+            advertisingRestartAt = now;
+        }
+        if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+            Serial.println(F("[ANCS] Retry reset; advertising ready"));
+        }
+        diagnostics::wakeLoop();
         return;
     }
 
-    Serial.println(F("[ANCS] Manual BLE reconnect requested"));
+    cleanupOnNextConnection = true;
     ancsSetupState = AncsSetupState::Failed;
+    if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+        Serial.println(F("[ANCS] Manual BLE reconnect requested"));
+    }
+    diagnostics::wakeLoop();
+}
+
+unsigned long nextWakeMs(unsigned long now)
+{
+    if (!bleInitialized) {
+        return 60000UL;
+    }
+
+    const uint32_t connectionState = activeConnectionState.load(
+        std::memory_order_acquire
+    );
+    if (
+        connectionState != managedConnectionState
+        || disconnectLogPending.load(std::memory_order_acquire)
+        || connParamLogPending.load(std::memory_order_acquire)
+        || advCheckRequested.load(std::memory_order_acquire)
+    ) {
+        return 0;
+    }
+
+    const uint16_t connectionHandle = connectionHandleFromState(
+        connectionState
+    );
+    if (
+        connectionHandle != BLE_CONN_HANDLE_INVALID
+        && !cleanupOnNextConnection
+    ) {
+        if (
+            authFailedConnectionState.load(std::memory_order_acquire)
+                == connectionState
+        ) {
+            return 0;
+        }
+        if (
+            ancsSetupState == AncsSetupState::Idle
+            && encryptedConnectionState.load(std::memory_order_acquire)
+                == connectionState
+        ) {
+            return 0;
+        }
+    }
+
+    unsigned long bestMs = 60000UL;
+
+    tightenWakeMs(bestMs, now, nextChargingStatusUpdateAt);
+    if (batterySampleDeferred) {
+        if (!hapticManager::isActive()) {
+            bestMs = 0;
+        } else if (250UL < bestMs) {
+            bestMs = 250UL;
+        }
+    } else {
+        tightenWakeMs(bestMs, now, nextBatteryLevelUpdateAt);
+    }
+
+    tightenWakeMs(bestMs, now, nextLowBatteryLedAt);
+
+    if (connectionHandle == BLE_CONN_HANDLE_INVALID) {
+        if (advertisingRestartPending) {
+            tightenWakeMs(bestMs, now, advertisingRestartAt);
+        } else {
+            tightenWakeMs(bestMs, now, nextAdvWatchdogAt);
+        }
+        tightenWakeMs(bestMs, now, nextStatusAt);
+    } else if (cleanupOnNextConnection) {
+        if (!recoveryDisconnectExpected) {
+            if (notificationProcessing.load(std::memory_order_acquire)) {
+                if (50UL < bestMs) {
+                    bestMs = 50UL;
+                }
+            } else {
+                tightenWakeMs(bestMs, now, cleanupDisconnectRetryAt);
+            }
+        }
+    } else if (ancsSetupState == AncsSetupState::Idle) {
+        tightenWakeMs(bestMs, now, pairingDeadlineAt);
+    } else if (ancsSetupState == AncsSetupState::Waiting) {
+        if (notificationProcessing.load(std::memory_order_acquire)) {
+            if (50UL < bestMs) {
+                bestMs = 50UL;
+            }
+        } else {
+            tightenWakeMs(bestMs, now, nextAncsSetupAt);
+        }
+    } else if (ancsSetupState == AncsSetupState::Ready && connParamUpdatePending) {
+        if (notificationProcessing.load(std::memory_order_acquire)) {
+            if (50UL < bestMs) {
+                bestMs = 50UL;
+            }
+        } else {
+            tightenWakeMs(bestMs, now, nextConnParamUpdateAt);
+        }
+    }
+
+    return bestMs;
 }
 
 } // namespace bleManager

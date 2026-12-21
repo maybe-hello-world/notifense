@@ -8,7 +8,6 @@ namespace {
 
 #if defined(EXTERNAL_FLASH_USE_QSPI)
 Adafruit_FlashTransport_QSPI flashTransport;
-Adafruit_SPIFlash externalFlash(&flashTransport);
 #endif
 
 void powerDownImu()
@@ -54,26 +53,34 @@ void powerDownMicrophone()
 bool powerDownExternalFlash()
 {
 #if defined(EXTERNAL_FLASH_USE_QSPI)
+    // Bypass Adafruit_SPIFlash::begin() to avoid:
+    // 1. P25Q16H JEDEC rejection leaving NRF_QSPI permanently active;
+    // 2. Warm-reset DPD rejection (flash ignores 0x9F while already in DPD);
+    // 3. Unbounded WIP status polling loops during setup().
+    flashTransport.begin();
 
-    if (!externalFlash.begin()) {
-        Serial.println(F("[POWER] Could not initialize external QSPI flash"));
-        return false;
+    // Deep Power-Down (0xB9) works on both GD25Q16C and P25Q16H.
+    const bool dpdSent = flashTransport.runCommand(0xB9);
+    delayMicroseconds(50);
+
+    // Unconditionally uninitialize NRF_QSPI (applies Nordic Errata 122).
+    flashTransport.end();
+
+#ifdef PIN_QSPI_CS
+    // Hold CS# cleanly HIGH after nrfx_qspi_uninit() releases QSPI PSEL so the
+    // external flash remains in deep power-down without floating-pin leakage.
+    digitalWrite(PIN_QSPI_CS, HIGH);
+    pinMode(PIN_QSPI_CS, OUTPUT);
+#endif
+
+    if (dpdSent) {
+        Serial.println(F("[POWER] External QSPI flash sent to deep power-down"));
+    } else {
+        Serial.println(
+            F("[POWER] External QSPI disabled (flash already in DPD or offline)")
+        );
     }
-
-    const uint32_t jedec = externalFlash.getJEDECID();
-
-    Serial.print(F("[POWER] QSPI JEDEC: 0x"));
-    Serial.println(jedec, HEX);
-
-    // GD25Q16C deep-power-down command
-    flashTransport.runCommand(0xB9);
-
-    delay(1);
-
-    externalFlash.end();
-
-    Serial.println(F("[POWER] External QSPI flash sent to deep power-down"));
-    return true;
+    return dpdSent;
 
 #else
     Serial.println(F("[POWER] No external QSPI flash configured"));

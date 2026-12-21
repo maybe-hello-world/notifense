@@ -3,42 +3,38 @@
 #include <string.h>
 
 #include "crash_log.h"
+#include "diagnostics.h"
 #include "haptic_manager.h"
 
 namespace notificationProcessor {
 namespace {
 
-constexpr uint8_t DEFAULT_NOTIFICATION_EFFECT = 13;
-constexpr uint8_t IMPORTANT_NOTIFICATION_EFFECT = 67;
+constexpr hapticManager::HapticPattern DEFAULT_NOTIFICATION_PATTERN =
+    hapticManager::HapticPattern::Default;
+constexpr hapticManager::HapticPattern IMPORTANT_NOTIFICATION_PATTERN =
+    hapticManager::HapticPattern::Important;
 
 struct AppHapticRule {
     const char *appId;
-    uint8_t effectId;
-    uint8_t count;
+    hapticManager::HapticPattern pattern;
 };
 
 struct CategoryHapticRule {
     uint8_t categoryId;
-    uint8_t effectId;
-    uint8_t count;
+    hapticManager::HapticPattern pattern;
 };
 
-// Effects: https://learn.adafruit.com/assets/72593
-
-// App-specific haptic rules. 
+// App-specific haptic pattern rules (played via DRV2605L 8-slot sequencer).
 constexpr AppHapticRule APP_HAPTIC_RULES[] = {
-    {"com.google.Gmail", 37, 2},
-    {"com.google.Calendar", 48, 2},
-
-    {"com.openai.chat", 1, 1},
-
-    {"com.hammerandchisel.discord", 27, 1},
-    {"ph.telegra.Telegraph", 26, 3},
+    {"com.google.Gmail", hapticManager::HapticPattern::Gmail},
+    {"com.google.Calendar", hapticManager::HapticPattern::Calendar},
+    {"com.openai.chat", hapticManager::HapticPattern::ChatGpt},
+    {"com.hammerandchisel.discord", hapticManager::HapticPattern::Discord},
+    {"ph.telegra.Telegraph", hapticManager::HapticPattern::Telegram},
 };
-
 
 // Sparse category mapping.
-// ANCS category IDs correspond to your CATEGORY_NAMES table:
+// ANCS category IDs correspond to the CATEGORY_NAMES table:
 // 0 Other
 // 1 Incoming Call
 // 2 Missed Call
@@ -52,8 +48,8 @@ constexpr AppHapticRule APP_HAPTIC_RULES[] = {
 // 10 Location
 // 11 Entertainment
 constexpr CategoryHapticRule CATEGORY_HAPTIC_RULES[] = {
-    {1, 15, 1},  // Incoming Call
-    {2, 3, 5},  // Missed Call
+    {1, hapticManager::HapticPattern::IncomingCall}, // Incoming Call
+    {2, hapticManager::HapticPattern::MissedCall},   // Missed Call
 };
 
 const char *const EVENT_NAMES[] = {
@@ -77,14 +73,6 @@ const char *const CATEGORY_NAMES[] = {
     "Entertainment"
 };
 
-void playEffect(uint8_t effectId, uint8_t count)
-{
-    for (uint8_t i = 0; i < count; ++i) {
-        hapticManager::playEffect(effectId);
-    }
-}
-
-
 const AppHapticRule *findAppRule(const NotificationDetails &notification)
 {
     if (notification.appIdLength == 0) {
@@ -104,7 +92,6 @@ const AppHapticRule *findAppRule(const NotificationDetails &notification)
 
     return nullptr;
 }
-
 
 const CategoryHapticRule *findCategoryRule(uint8_t categoryId)
 {
@@ -131,26 +118,28 @@ void decideNotificationAction(const NotificationDetails &notification)
         return;
     }
 
-    // Important notifications get a pre-notification haptic.
+    crashLog::setAncsCbPhase(crashLog::BlePhase::AncsHapticQueue);
+
+    // Important notifications get a distinct pre-notification pattern.
     if (notification.important) {
-        hapticManager::playEffect(IMPORTANT_NOTIFICATION_EFFECT);
+        hapticManager::playPattern(IMPORTANT_NOTIFICATION_PATTERN);
     }
 
     // 1. App-specific rule has highest priority.
     if (const AppHapticRule *rule = findAppRule(notification)) {
-        playEffect(rule->effectId, rule->count);
+        hapticManager::playPattern(rule->pattern);
         return;
     }
 
     // 2. Otherwise try category-specific rule.
     if (const CategoryHapticRule *rule =
             findCategoryRule(notification.categoryId)) {
-        playEffect(rule->effectId, rule->count);
+        hapticManager::playPattern(rule->pattern);
         return;
     }
 
-    // 3. Otherwise default notification effect.
-    hapticManager::playEffect(DEFAULT_NOTIFICATION_EFFECT);
+    // 3. Otherwise default notification pattern.
+    hapticManager::playPattern(DEFAULT_NOTIFICATION_PATTERN);
 }
 
 // Internal parsing, printing, and dispatch code below is not intended for
@@ -186,117 +175,110 @@ void loadNotificationAttributes(
     NotificationDetails &notification
 )
 {
-    crashLog::setBlePhase(crashLog::BlePhase::AncsGetAppId);
+    crashLog::setAncsCbPhase(crashLog::BlePhase::AncsGetAppId);
     notification.appIdLength = ancsClient.getAppID(
         notification.uid,
         notification.appId,
         sizeof(notification.appId) - 1
     );
 
+    if (notification.appIdLength >= sizeof(notification.appId)) {
+        notification.appIdLength = sizeof(notification.appId) - 1;
+    }
+    notification.appId[notification.appIdLength] = '\0';
+
     if (notification.appIdLength > 0) {
         crashLog::setLastAppId(notification.appId, notification.appIdLength);
     }
-
-    // Extra ANCS text attributes are intentionally skipped for now to avoid
-    // unnecessary BLE round-trips and extra calls into Adafruit's BLEAncs
-    // getAttribute/getAppAttribute helpers. Uncomment below (and in
-    // printNotificationDetails) if title/message-based rules are added later.
-    /*
-    if (notification.appIdLength > 0) {
-        crashLog::setBlePhase(crashLog::BlePhase::AncsGetAppName);
-        notification.appNameLength = ancsClient.getAppAttribute(
-            notification.appId,
-            ANCS_APP_ATTR_DISPLAY_NAME,
-            notification.appName,
-            sizeof(notification.appName) - 1
-        );
-    }
-
-    crashLog::setBlePhase(crashLog::BlePhase::AncsGetTitle);
-    notification.titleLength = ancsClient.getTitle(
-        notification.uid,
-        notification.title,
-        sizeof(notification.title) - 1
-    );
-    crashLog::setBlePhase(crashLog::BlePhase::AncsGetSubtitle);
-    notification.subtitleLength = ancsClient.getSubtitle(
-        notification.uid,
-        notification.subtitle,
-        sizeof(notification.subtitle) - 1
-    );
-    crashLog::setBlePhase(crashLog::BlePhase::AncsGetMessage);
-    notification.messageLength = ancsClient.getMessage(
-        notification.uid,
-        notification.message,
-        sizeof(notification.message) - 1
-    );
-    crashLog::setBlePhase(crashLog::BlePhase::AncsGetDate);
-    notification.dateLength = ancsClient.getDate(
-        notification.uid,
-        notification.date,
-        sizeof(notification.date) - 1
-    );
-    */
-}
-
-void printAttribute(
-    const __FlashStringHelper *label,
-    const char *value,
-    uint16_t length
-)
-{
-    Serial.print(label);
-    Serial.println(length > 0 ? value : "<unavailable>");
 }
 
 void printNotificationDetails(const NotificationDetails &notification)
 {
+    // This runs on the priority-2 ada_callback task. Guard every write with
+    // serialReadyFor() so a stalled USB reader can never block and starve
+    // loop_task or SoftDevice deferred handlers.
+    if (!shouldFetchAttributes(notification)) {
+        if (!diagnostics::serialReadyFor(64)) {
+            return;
+        }
+        Serial.print(
+            notification.eventId == ANCS_EVT_NOTIFICATION_REMOVED
+                ? F("[ANCS] Removed cat=")
+                : F("[ANCS] Ignored evt=")
+        );
+        if (notification.eventId != ANCS_EVT_NOTIFICATION_REMOVED) {
+            Serial.print(notification.eventId);
+            Serial.print(F(" cat="));
+        }
+        Serial.print(notification.categoryId);
+        Serial.print(F(" uid="));
+        Serial.print(notification.uid);
+        Serial.print(F(" pre="));
+        Serial.print(notification.preExisting ? 1 : 0);
+        Serial.print(F(" sil="));
+        Serial.println(notification.silent ? 1 : 0);
+        return;
+    }
+
+    if (!diagnostics::serialReadyFor(48)) {
+        return;
+    }
     Serial.println();
     Serial.println(F("========== iOS notification =========="));
+
+    if (!diagnostics::serialReadyFor(48)) {
+        return;
+    }
     Serial.print(F("[ANCS] Event: "));
     Serial.print(eventName(notification.eventId));
     Serial.print(F(" ("));
     Serial.print(notification.eventId);
     Serial.println(')');
 
+    if (!diagnostics::serialReadyFor(56)) {
+        return;
+    }
     Serial.print(F("[ANCS] Category: "));
     Serial.print(categoryName(notification.categoryId));
     Serial.print(F(" ("));
     Serial.print(notification.categoryId);
     Serial.println(')');
 
-    Serial.print(F("[ANCS] Category count: "));
-    Serial.println(notification.categoryCount);
-    Serial.print(F("[ANCS] UID: "));
+    if (!diagnostics::serialReadyFor(48)) {
+        return;
+    }
+    Serial.print(F("[ANCS] Count: "));
+    Serial.print(notification.categoryCount);
+    Serial.print(F(", UID: "));
     Serial.println(notification.uid);
 
-    Serial.print(F("[ANCS] Flags: silent="));
-    Serial.print(notification.silent);
-    Serial.print(F(", important="));
-    Serial.print(notification.important);
-    Serial.print(F(", pre-existing="));
-    Serial.print(notification.preExisting);
-    Serial.print(F(", positive-action="));
-    Serial.print(notification.positiveAction);
-    Serial.print(F(", negative-action="));
-    Serial.println(notification.negativeAction);
+    if (!diagnostics::serialReadyFor(56)) {
+        return;
+    }
+    Serial.print(F("[ANCS] Flags: sil="));
+    Serial.print(notification.silent ? 1 : 0);
+    Serial.print(F(" imp="));
+    Serial.print(notification.important ? 1 : 0);
+    Serial.print(F(" pre="));
+    Serial.print(notification.preExisting ? 1 : 0);
+    Serial.print(F(" pos="));
+    Serial.print(notification.positiveAction ? 1 : 0);
+    Serial.print(F(" neg="));
+    Serial.println(notification.negativeAction ? 1 : 0);
 
-    if (shouldFetchAttributes(notification)) {
-        printAttribute(F("[ANCS] App ID: "), notification.appId, notification.appIdLength);
-        /*
-        printAttribute(F("[ANCS] App name: "), notification.appName, notification.appNameLength);
-        printAttribute(F("[ANCS] Title: "), notification.title, notification.titleLength);
-        printAttribute(F("[ANCS] Subtitle: "), notification.subtitle, notification.subtitleLength);
-        printAttribute(F("[ANCS] Message: "), notification.message, notification.messageLength);
-        printAttribute(F("[ANCS] Date: "), notification.date, notification.dateLength);
-        */
-    } else if (notification.eventId == ANCS_EVT_NOTIFICATION_REMOVED) {
-        Serial.println(F("[ANCS] Removed notification; attributes not requested"));
-    } else {
-        Serial.println(F("[ANCS] Ignored notification; attributes not requested"));
+    const size_t appLineLen = 20U + (
+        notification.appIdLength > 0 ? notification.appIdLength : 13U
+    );
+    if (diagnostics::serialReadyFor(appLineLen)) {
+        Serial.print(F("[ANCS] App ID: "));
+        Serial.println(
+            notification.appIdLength > 0 ? notification.appId : "<unavailable>"
+        );
     }
 
-    Serial.println(F("======================================"));
+    if (diagnostics::serialReadyFor(44)) {
+        Serial.println(F("======================================"));
+    }
 }
 
 } // namespace
@@ -339,12 +321,10 @@ void processNotification(
     if (shouldFetchAttributes(details)) {
         loadNotificationAttributes(ancsClient, details);
         const uint16_t lenInfo = static_cast<uint16_t>(
-            ((details.appIdLength & 0xFFU) << 8)
-            | (details.titleLength & 0xFFU)
+            (details.appIdLength & 0xFFU) << 8
         );
         const uint32_t flagInfo =
-            (static_cast<uint32_t>(details.messageLength & 0xFFFFU) << 16)
-            | (details.silent ? 0x01UL : 0UL)
+            (details.silent ? 0x01UL : 0UL)
             | (details.important ? 0x02UL : 0UL)
             | (details.preExisting ? 0x04UL : 0UL);
         crashLog::recordEvent(
@@ -356,7 +336,7 @@ void processNotification(
     }
 
     printNotificationDetails(details);
-    crashLog::setBlePhase(crashLog::BlePhase::AncsDecideAction);
+    crashLog::setAncsCbPhase(crashLog::BlePhase::AncsDecideAction);
     decideNotificationAction(details);
     crashLog::recordEvent(
         crashLog::EventType::AncsNotifDone,

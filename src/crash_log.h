@@ -6,9 +6,15 @@
 
 namespace crashLog {
 
+constexpr uint8_t DFU_MAGIC_UF2 = 0x57;
+constexpr uint8_t DFU_MAGIC_SERIAL = 0x4E;
+constexpr uint8_t SAFE_RECOVERY_FAILURE_THRESHOLD = 3;
+
 enum class LoopPhase : uint8_t {
     Unknown = 0,
     SetupStart,
+    UsbGraceWindow,
+    SafeRecovery,
     SetupBattery,
     SetupHaptic,
     SetupBle,
@@ -63,6 +69,9 @@ enum class EventType : uint8_t {
     None = 0,
     BootStart,
     BootReady,
+    BootHealthy,
+    EnterBootloader,
+    SafeRecovery,
     BleConnected,
     BleDisconnected,
     BleSecUpdate,
@@ -100,13 +109,39 @@ void begin();
 // Marks setup complete and starts the hardware watchdog timer.
 void markRunningAndStartWatchdog();
 
+// Reloads the hardware watchdog if it is currently running (including across
+// soft resets before markRunningAndStartWatchdog() is called).
+void feedWatchdogIfRunning();
+
 // Reloads the hardware watchdog and refreshes loop health metadata.
 void feedWatchdog();
+
+// Marks this boot healthy after sustained loop execution, clearing the
+// consecutive boot-failure counter.
+void markHealthy();
+
+// Marks an intentional reboot/DFU transition so the next boot does not treat
+// it as a crash or increment consecutiveBootFailures.
+void markCleanReset();
+
+uint8_t consecutiveBootFailureCount();
+void clearBootFailureCount();
+bool isSafeRecoveryNeeded();
+
+// SoftDevice-safe and watchdog-safe reboot into the Adafruit nRF52 bootloader
+// (DFU_MAGIC_UF2 = 0x57 or DFU_MAGIC_SERIAL = 0x4E). Set flushSerial=false when
+// invoked from TinyUSB callbacks inside usb_device_task.
+[[noreturn]] void enterBootloader(uint8_t dfuMagic, bool flushSerial = true);
+
+// Clears the failure counter, marks a clean reset, feeds WDT if running, and
+// performs a SoftDevice-safe system reset.
+[[noreturn]] void cleanReboot();
 
 bool isRunning();
 
 void setLoopPhase(LoopPhase phase);
-void setBlePhase(BlePhase phase);
+void setBleEvtPhase(BlePhase phase);
+void setAncsCbPhase(BlePhase phase);
 void setHapticStatus(uint8_t state, uint8_t activeEffectId);
 void setBatteryMillivolts(uint16_t millivolts);
 void setLastAppId(const char *appId, uint16_t length);

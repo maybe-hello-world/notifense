@@ -1,15 +1,16 @@
 #include "voltage_history.h"
 
 #include <Arduino.h>
-#include <bluefruit.h>
 
 #include "battery_manager.h"
 #include "crash_log.h"
+#include "haptic_manager.h"
 
 namespace voltageHistory {
 namespace {
 
 constexpr unsigned long USB_POLL_INTERVAL_MS = 1000UL;
+constexpr unsigned long HAPTIC_DEFER_RETRY_MS = 100UL;
 
 // One voltage measurement every 15 minutes.
 constexpr unsigned long SAMPLE_INTERVAL_MINUTES = 15UL;
@@ -39,24 +40,7 @@ unsigned long nextUsbPollAt = 0;
 
 bool batterySessionActive = false;
 bool lastUsbPowered = true;
-
-bool usbPowerPresent()
-{
-    // voltageHistory::begin() is called after Bluefruit.begin(), so the
-    // SoftDevice owns the POWER peripheral. Ask it for USB status instead
-    // of directly poking NRF_POWER.
-    uint32_t usbStatus = 0;
-
-    if (sd_power_usbregstatus_get(&usbStatus) != NRF_SUCCESS) {
-        // Fail safe: if we can't determine USB state, don't record a
-        // potentially charger-contaminated voltage.
-        return true;
-    }
-
-    return (
-        usbStatus & POWER_USBREGSTATUS_VBUSDETECT_Msk
-    ) != 0;
-}
+bool sampleDeferredForHaptic = false;
 
 void clearSamples()
 {
@@ -89,6 +73,14 @@ void addSample(unsigned long now)
     }
 }
 
+void advanceSampleSchedule(unsigned long now)
+{
+    nextSampleAt += SAMPLE_INTERVAL_MS;
+    while (static_cast<long>(now - nextSampleAt) >= 0) {
+        nextSampleAt += SAMPLE_INTERVAL_MS;
+    }
+}
+
 void startBatterySession(unsigned long now)
 {
     clearSamples();
@@ -96,9 +88,17 @@ void startBatterySession(unsigned long now)
     batterySessionActive = true;
     sessionStartedAt = now;
 
+    if (hapticManager::isActive()) {
+        // Avoid sampling during LRA current sag; take the opening sample on
+        // the next idle wake.
+        sampleDeferredForHaptic = true;
+        nextSampleAt = now;
+        return;
+    }
+
+    sampleDeferredForHaptic = false;
     // Record the voltage immediately after USB disappears.
     addSample(now);
-
     nextSampleAt = now + SAMPLE_INTERVAL_MS;
 }
 
@@ -108,8 +108,9 @@ void begin()
 {
     const unsigned long now = millis();
 
-    lastUsbPowered = usbPowerPresent();
+    lastUsbPowered = batteryManager::isUsbPowered();
     nextUsbPollAt = now + USB_POLL_INTERVAL_MS;
+    sampleDeferredForHaptic = false;
 
     if (!lastUsbPowered) {
         startBatterySession(now);
@@ -125,18 +126,7 @@ void begin()
 void update()
 {
     const unsigned long now = millis();
-
-    // Checking once per second is plenty. More GPIO bureaucracy would
-    // accomplish remarkably little.
-    if (
-        static_cast<long>(now - nextUsbPollAt) < 0
-    ) {
-        return;
-    }
-
-    nextUsbPollAt = now + USB_POLL_INTERVAL_MS;
-
-    const bool usbPowered = usbPowerPresent();
+    const bool usbPowered = batteryManager::isUsbPowered();
 
     if (usbPowered != lastUsbPowered) {
         lastUsbPowered = usbPowered;
@@ -151,22 +141,58 @@ void update()
             // Freeze the history. Do NOT measure after USB insertion:
             // charging immediately alters battery terminal voltage.
             batterySessionActive = false;
+            sampleDeferredForHaptic = false;
         } else {
             // Every fresh USB disconnect begins a new experiment.
             startBatterySession(now);
         }
     }
 
+    if (usbPowered) {
+        if (static_cast<long>(now - nextUsbPollAt) >= 0) {
+            nextUsbPollAt = now + USB_POLL_INTERVAL_MS;
+        }
+        return;
+    }
+
     if (
-        usbPowered
-        || !batterySessionActive
+        !batterySessionActive
         || static_cast<long>(now - nextSampleAt) < 0
     ) {
         return;
     }
 
+    if (hapticManager::isActive()) {
+        // Defer ADC reading until the 200 mA LRA is idle so sag does not
+        // corrupt the discharge curve.
+        sampleDeferredForHaptic = true;
+        return;
+    }
+
+    sampleDeferredForHaptic = false;
     addSample(now);
-    nextSampleAt = now + SAMPLE_INTERVAL_MS;
+    advanceSampleSchedule(now);
+}
+
+unsigned long nextWakeMs(unsigned long now)
+{
+    if (lastUsbPowered) {
+        const long remaining = static_cast<long>(nextUsbPollAt - now);
+        return remaining <= 0
+            ? USB_POLL_INTERVAL_MS
+            : static_cast<unsigned long>(remaining);
+    }
+
+    if (!batterySessionActive) {
+        return SAMPLE_INTERVAL_MS;
+    }
+
+    if (sampleDeferredForHaptic) {
+        return HAPTIC_DEFER_RETRY_MS;
+    }
+
+    const long remaining = static_cast<long>(nextSampleAt - now);
+    return remaining <= 0 ? 0UL : static_cast<unsigned long>(remaining);
 }
 
 void report()
@@ -204,6 +230,10 @@ void report()
         % SAMPLE_CAPACITY;
 
     for (size_t i = 0; i < sampleCount; ++i) {
+        if ((i & 0x0FU) == 0) {
+            crashLog::feedWatchdogIfRunning();
+        }
+
         const size_t index =
             (oldestIndex + i) % SAMPLE_CAPACITY;
 
@@ -217,6 +247,8 @@ void report()
             3
         );
     }
+
+    crashLog::feedWatchdogIfRunning();
 
     if (sampleCount >= 2) {
         const VoltageSample &first =

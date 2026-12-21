@@ -7,6 +7,8 @@ namespace notificationProcessor {
 
 constexpr uint8_t ATTRIBUTE_BUFFER_SIZE = 128;
 
+// Extra ANCS text attribute buffers (appName, title, subtitle, message, date)
+// are omitted while text fetching is disabled to save 640 B of static RAM.
 struct NotificationDetails {
     uint8_t eventId;
     uint8_t categoryId;
@@ -20,18 +22,7 @@ struct NotificationDetails {
     bool negativeAction;
 
     char appId[ATTRIBUTE_BUFFER_SIZE];
-    char appName[ATTRIBUTE_BUFFER_SIZE];
-    char title[ATTRIBUTE_BUFFER_SIZE];
-    char subtitle[ATTRIBUTE_BUFFER_SIZE];
-    char message[ATTRIBUTE_BUFFER_SIZE];
-    char date[ATTRIBUTE_BUFFER_SIZE];
-
     uint16_t appIdLength;
-    uint16_t appNameLength;
-    uint16_t titleLength;
-    uint16_t subtitleLength;
-    uint16_t messageLength;
-    uint16_t dateLength;
 };
 
 void decideNotificationAction(const NotificationDetails &notification);
