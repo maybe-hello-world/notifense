@@ -14,12 +14,12 @@
 #include "crash_log.h"
 #include "diagnostics.h"
 #include "haptic_manager.h"
+#include "lovense_service.h"
 #include "notification_processor.h"
 
 namespace bleManager {
 namespace {
 
-constexpr char DEVICE_NAME[] = "Notifense";
 constexpr int8_t TX_POWER_DBM = 0;
 constexpr uint16_t CONNECTION_INTERVAL_MIN_MS = 15;
 constexpr uint16_t CONNECTION_INTERVAL_MAX_MS = 30;
@@ -307,6 +307,7 @@ uint16_t connectionHandleFromState(uint32_t state)
 
 void beginConnectionSession(uint16_t connectionHandle)
 {
+    lovenseService::onConnect();
     readyConnectionState.store(
         NO_CONNECTION_STATE,
         std::memory_order_relaxed
@@ -334,6 +335,7 @@ void endConnectionSession(uint16_t connectionHandle)
         return;
     }
 
+    lovenseService::onDisconnect();
     readyConnectionState.store(
         NO_CONNECTION_STATE,
         std::memory_order_relaxed
@@ -583,6 +585,7 @@ void startManagedConnection(
     if (connection->secured()) {
         // This commonly happens on reconnect when the existing bond has
         // already been used to restore encryption.
+        lovenseService::setLinkSecured(true);
         if (
             encryptedConnectionState.load(std::memory_order_acquire)
                 != connectionState
@@ -1098,6 +1101,7 @@ void updateBatteryService(unsigned long now)
 
             if (statusOk) {
                 currentBatteryLevel = percentage;
+                lovenseService::setCachedBatteryPercent(currentBatteryLevel);
                 crashLog::recordEvent(
                     crashLog::EventType::BatteryUpdate,
                     crashLog::TaskTag::Loop,
@@ -1127,6 +1131,21 @@ void updateBatteryService(unsigned long now)
     }
 }
 
+bool configureScanResponse()
+{
+    Bluefruit.ScanResponse.clearData();
+
+    // Put Lovense 128-bit UUID (18 B) + Complete Name (9-10 B) in ScanResponse
+    // (<= 28 / 31 B), keeping Primary Adv (28 / 31 B: Flags + TxPower + BAS +
+    // ANCS Solicitation) unchanged for reliable iOS background ANCS reconnect.
+    if (lovenseService::ENABLE_LOVENSE_EMULATION) {
+        (void)lovenseService::addToScanResponse(Bluefruit.ScanResponse);
+    }
+
+    const bool nameAdded = Bluefruit.ScanResponse.addName();
+    return nameAdded && Bluefruit.ScanResponse.count() <= 31U;
+}
+
 bool startAdvertising()
 {
     Bluefruit.Advertising.addFlags(BLE_GAP_ADV_FLAGS_LE_ONLY_GENERAL_DISC_MODE);
@@ -1142,7 +1161,9 @@ bool startAdvertising()
         return failBleSetup(F("could not add ANCS Service Solicitation"));
     }
 
-    Bluefruit.ScanResponse.addName();
+    if (!configureScanResponse()) {
+        return failBleSetup(F("scan response exceeds 31-byte BLE budget"));
+    }
     Bluefruit.Advertising.restartOnDisconnect(false);
 
     // Apple recommends an exact 20 ms fast interval, followed by one of its
@@ -1234,6 +1255,7 @@ void bleEventCallback(ble_evt_t *event)
                 secured ? connectionState : NO_CONNECTION_STATE,
                 std::memory_order_release
             );
+            lovenseService::setLinkSecured(secured);
             crashLog::recordEvent(
                 crashLog::EventType::BleSecUpdate,
                 crashLog::TaskTag::BleEvt,
@@ -1484,7 +1506,7 @@ bool begin()
 
     Bluefruit.autoConnLed(false);
     Bluefruit.setTxPower(TX_POWER_DBM);
-    Bluefruit.setName(DEVICE_NAME);
+    Bluefruit.setName(lovenseService::advertisedName());
 
     if (
         !Bluefruit.Periph.setConnIntervalMS(
@@ -1506,6 +1528,15 @@ bool begin()
 
     if (!beginBatteryService()) {
         return false;
+    }
+
+    if (lovenseService::ENABLE_LOVENSE_EMULATION) {
+        lovenseService::setCachedBatteryPercent(currentBatteryLevel);
+        if (!lovenseService::begin()) {
+            if (diagnostics::serialReadyFor(SERIAL_LOG_MIN_BYTES)) {
+                Serial.println(F("[LVS] Init failed; continuing ANCS-only"));
+            }
+        }
     }
 
     if (!ancsClient.begin()) {

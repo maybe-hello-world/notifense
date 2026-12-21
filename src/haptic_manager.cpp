@@ -166,13 +166,14 @@ constexpr PatternSpec PATTERN_SPECS[] = {
     {{47, 0x8C, 47, 0x8C, 47, 0}, 6},         // Telegram: triple buzz
     {{15, 0x94, 15, 0x94, 15, 0}, 6},         // IncomingCall: triple 750 ms alert
     {{15, 0x8F, 47, 0}, 4},                   // MissedCall: long-short 100%
+    {{47, 0x88, 14, 0}, 4},                   // Nudge: tight warm double-heartbeat
 };
 
 constexpr size_t PATTERN_COUNT =
     sizeof(PATTERN_SPECS) / sizeof(PATTERN_SPECS[0]);
 
 static_assert(
-    PATTERN_COUNT == static_cast<size_t>(HapticPattern::MissedCall) + 1,
+    PATTERN_COUNT == static_cast<size_t>(HapticPattern::Nudge) + 1,
     "PATTERN_SPECS must match HapticPattern enum"
 );
 

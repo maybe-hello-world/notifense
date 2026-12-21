@@ -53,6 +53,7 @@ void printSerialCommands()
           "C=clear bonds, "
           "R=retry BLE, "
           "P[1-123]=play haptic, "
+          "N=nudge, "
           "K=calibrate LRA, "
           "U=UF2 bootloader, "
           "F=Serial DFU, "
@@ -245,6 +246,17 @@ void dispatchSerialCommand(SerialCommandMode mode)
                 'V'
             );
             voltageHistory::report();
+            break;
+
+        case 'n':
+        case 'N':
+            crashLog::recordEvent(
+                crashLog::EventType::SerialCommand,
+                crashLog::TaskTag::Loop,
+                'N'
+            );
+            Serial.println(F("[SERIAL] Playing nudge haptic pattern"));
+            hapticManager::playPattern(hapticManager::HapticPattern::Nudge);
             break;
 
         case 'k':

@@ -14,6 +14,7 @@ enum class HapticPattern : uint8_t {
     Telegram,
     IncomingCall,
     MissedCall,
+    Nudge,
 };
 
 void begin();

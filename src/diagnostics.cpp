@@ -175,3 +175,25 @@ void blinkLed(
 }
 
 } // namespace diagnostics
+
+extern "C" {
+
+// The Seeed XIAO nRF52840 Sense Adafruit core compiles ledOn()/ledOff() as
+// active-high (OUTSET/OUTCLR), whereas the XIAO RGB LEDs are active-low.
+// InternalFS's flash_cache_write()/flash_cache_flush() bracket every internal
+// flash write (including Bluefruit bond_save_cccd/bond_save_keys, crash_log,
+// and LRA calibration) with ledOn(LED_RED) / ledOff(LED_RED), leaving P0.26
+// driven LOW (red LED permanently on) after the first post-setup flash write.
+// Suppress core ledOn()/ledOff() so InternalFS never hijacks status LEDs or
+// wastes battery current; all app LED control goes through diagnostics::*.
+void __wrap_ledOn(uint32_t pin)
+{
+    (void)pin;
+}
+
+void __wrap_ledOff(uint32_t pin)
+{
+    (void)pin;
+}
+
+} // extern "C"
